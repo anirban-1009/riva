@@ -1,0 +1,125 @@
+# Copy this file to config.yml (gitignored) and adjust as needed.
+# Every key is optional; omitting one falls back to the default noted below.
+
+# Which LLM backend to talk to: "ollama" (default in config.py) or "openai"
+# (any OpenAI-compatible API - local mlx_lm.server, vLLM, LM Studio, OpenAI,
+# Groq, OpenRouter, etc.). Configure it via `openai:` or `ollama:` below.
+# Can also be overridden via RIVA_PROVIDER or PROVIDER env vars.
+provider: openai
+
+# When set, every /v1/chat/completions request uses this model regardless of
+# what the client asks for. Leave unset to let each request pick its own
+# model. Run `curl localhost:8085/v1/models` to see what's available.
+# Can also be overridden via RIVA_MODEL or MODEL env vars.
+model: mlx-community/gemma-4-E4B-it-qat-4bit
+
+# Target model to dispatch requests to when a client specifies `model: "riva"`
+# (Assistant Mode with persistent user profile injection & episodic memory).
+# Defaults to `model` above, or "llama3:8b".
+assistant_model: mlx-community/gemma-4-E4B-it-qat-4bit
+
+# Only used when provider is "openai". Both keys are optional here and fall
+# back to the OPENAI_BASE_URL / OPENAI_API_KEY env vars if omitted - keep
+# api_key out of this file (env var only) if you'd rather not have a secret
+# sitting in a config file, even a gitignored one.
+openai:
+  base_url: http://localhost:8081/v1   # e.g. a local mlx_lm.server
+# api_key: sk-...                      # only needed for a real hosted API
+
+# Only used when provider is "ollama". Both keys fall back to OLLAMA_BASE_URL
+# and OLLAMA_MODEL env vars if omitted.
+# ollama:
+#   base_url: http://localhost:11434
+#   model: llama3:8b
+
+# Kill switch for the extended-thinking heuristic. false disables "think"
+# entirely regardless of prompt content or model capability; true (default)
+# leaves the per-request heuristic in reasoning.py in charge.
+thinking: true
+
+# When false, every /v1/chat/completions request is forced non-streaming
+# regardless of the client's "stream" field. true (default) respects
+# whatever the client asks for.
+streaming: true
+
+# Enable/disable in-process Laya MLX model for memory routing (default: false).
+# - false: Uses fast deterministic linguistic & syntactic regex heuristics (< 0.2ms, 0 MB extra RAM).
+# - true: Loads aac6fef/laya-mlx in-process (~800MB resident RAM) for SLM binary contrast.
+# Can also be set via RIVA_MEMORY_LAYA=true env var.
+memory_router_laya: false
+
+# Directory where local SQLite stores (profile.db, memory.db) reside.
+# Defaults to ~/.riva, or can be set via RIVA_DATA_DIR env var.
+# data_dir: ~/.riva
+
+# Semantic Memory Retrieval (M4)
+# Enable/disable vector similarity recall in Hybrid Context Assembly (default: true).
+# Can also be set via RIVA_SEMANTIC_RECALL env var.
+semantic_recall: true
+
+embedding:
+  provider: ollama                     # "ollama" (default), "openai", "mlx", or "mock" (RIVA_EMBEDDING_PROVIDER)
+  model: nomic-embed-text              # Local embedding model name (RIVA_EMBEDDING_MODEL)
+# base_url: http://localhost:11434     # Defaults to ollama.base_url / OLLAMA_BASE_URL (RIVA_EMBEDDING_BASE_URL)
+  dimension: 768                       # Vector dimension matching the embedding model (RIVA_EMBEDDING_DIMENSION)
+  top_k: 3                             # Max semantic turns injected per prompt (RIVA_SEMANTIC_TOP_K)
+  threshold: 0.38                      # Max cosine distance threshold for recall (RIVA_SEMANTIC_DISTANCE_THRESHOLD)
+
+# Proactive Local Digests (Phase 6 / M5)
+digest:
+  enabled: true
+  output_dir: ~/.riva/digests          # Local directory where markdown digests are archived
+  schedule_time: "08:00"               # Daily execution time (HH:MM) for launchd scheduler
+  signal:
+    enabled: true                      # Dispatch proactive digests via OpenClaw Signal bridge
+    recipient: ""                      # User's E.164 phone number (e.g. "+1234567890") or Signal handle
+    send_full: true                    # true: sends formatted digest; false: sends summary notification with file path
+  macos_fallback: true                 # Trigger native macOS banner (osascript) if Signal fails or is unconfigured
+
+# Model Context Protocol (MCP) Integrations (Phase 7 / M6)
+# Manage dynamically via CLI: riva mcp add <name> <command> [args...] / riva mcp remove <name>
+mcp:
+  enabled: true                        # Enable/disable MCP tool integrations globally
+  auto_approve_readonly: true          # Automatically execute read-only queries (searches, data fetches)
+  max_tool_iterations: 5               # Bound on ReAct tool loops per assistant turn
+  timeout_seconds: 30.0                # Execution timeout per tool call in seconds
+  server:
+    # Optional API key for authenticating incoming MCP requests over SSE/HTTP.
+    # Can also be set via RIVA_MCP_API_KEY or RIVA_API_KEY environment variable.
+    # When unset, local authentication is disabled.
+    api_key: null
+  servers:
+    # Example stdio MCP server (web search via DuckDuckGo with curl backend):
+    # search:
+    #   transport: stdio
+    #   readonly: true
+    #   enabled: true
+    #   timeout: 30.0
+    #   command: uvx
+    #   args:
+    #   - --from
+    #   - duckduckgo-mcp-server[browser]
+    #   - duckduckgo-mcp-server
+    #   - --search-backend
+    #   - curl
+    #   - --fetch-backend
+    #   - curl
+    #
+    # Example local filesystem MCP server:
+    # notes:
+    #   transport: stdio
+    #   readonly: true
+    #   enabled: true
+    #   timeout: 30.0
+    #   command: npx
+    #   args: ["-y", "@modelcontextprotocol/server-filesystem", "/Users/username/notes"]
+    #
+    # Example remote SSE MCP server:
+    # custom_service:
+    #   transport: sse
+    #   readonly: false
+    #   enabled: true
+    #   timeout: 30.0
+    #   url: "http://localhost:8000/sse"
+    #   headers:
+    #     Authorization: "Bearer your_token_here"
