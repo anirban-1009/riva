@@ -96,7 +96,7 @@ def test_cmd_digest_generate_with_mcp(tmp_path, capsys):
     args.channel = None
 
     mock_mgr = MagicMock()
-    mock_mgr.initialize_all = AsyncMock()
+    mock_mgr.connect_all = AsyncMock()
     mock_mgr.close_all = AsyncMock()
 
     with (
@@ -105,5 +105,5 @@ def test_cmd_digest_generate_with_mcp(tmp_path, capsys):
     ):
         exit_code = cmd_digest_generate(args)
         assert exit_code == 0
-        mock_mgr.initialize_all.assert_called_once()
+        mock_mgr.connect_all.assert_called_once()
         mock_mgr.close_all.assert_called_once()

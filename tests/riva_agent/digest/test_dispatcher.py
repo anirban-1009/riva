@@ -199,8 +199,8 @@ def test_dispatch_digest_missing_recipient_triggers_fallback():
 
 
 def test_send_signal_message_retries_transient_failure():
-    # First attempt fails with deadline, second attempt succeeds
-    fail_proc = MagicMock(returncode=1, stdout="", stderr="Signal HTTP exceeded deadline after 10000ms")
+    # A definitive (non-ambiguous) failure is retried; second attempt succeeds
+    fail_proc = MagicMock(returncode=1, stdout="", stderr="Signal RPC -1: Failed to send message")
     success_proc = MagicMock(returncode=0, stdout="sent", stderr="")
 
     with (
@@ -214,7 +214,7 @@ def test_send_signal_message_retries_transient_failure():
 
 
 def test_send_signal_message_retries_exhausted():
-    fail_proc = MagicMock(returncode=1, stdout="", stderr="Signal HTTP exceeded deadline after 10000ms")
+    fail_proc = MagicMock(returncode=1, stdout="", stderr="Signal RPC -1: Failed to send message")
 
     with (
         patch("shutil.which", return_value="/usr/local/bin/openclaw"),
@@ -224,3 +224,32 @@ def test_send_signal_message_retries_exhausted():
         assert res.success is False
         assert "after 3 attempt(s)" in res.message
         assert mock_run.call_count == 3
+
+
+def test_send_signal_message_no_retry_on_ambiguous_deadline_error():
+    # Deadline error is ambiguous: the message may already be enqueued upstream,
+    # so retrying would deliver duplicates. Must fail fast after ONE attempt.
+    fail_proc = MagicMock(
+        returncode=1, stdout="", stderr="OutboundDeliveryError: Signal HTTP exceeded deadline after 10000ms"
+    )
+
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/openclaw"),
+        patch("subprocess.run", return_value=fail_proc) as mock_run,
+    ):
+        res = send_signal_message("+1234567890", "Test message", max_retries=3, retry_delay=0.0)
+        assert res.success is False
+        assert "may still have been enqueued" in res.message
+        assert mock_run.call_count == 1
+
+
+def test_send_signal_message_no_retry_on_subprocess_timeout():
+    # A local timeout is equally ambiguous: openclaw ran and may have enqueued.
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/openclaw"),
+        patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["openclaw"], timeout=5)) as mock_run,
+    ):
+        res = send_signal_message("+1234567890", "Test message", timeout=5, max_retries=3, retry_delay=0.0)
+        assert res.success is False
+        assert "Timed out" in res.message
+        assert mock_run.call_count == 1

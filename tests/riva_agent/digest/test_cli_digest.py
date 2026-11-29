@@ -1,6 +1,6 @@
 import argparse
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from riva_agent.cli import (
     cmd_digest_generate,
@@ -23,7 +23,7 @@ def test_cmd_digest_generate_dry_run(capsys):
     )
     with (
         patch("riva_agent.digest.generator.collect_digest_context"),
-        patch("riva_agent.digest.generator.generate_digest") as mock_gen,
+        patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
     ):
         mock_gen.return_value = DigestRecord(
             id="d1",
@@ -48,7 +48,7 @@ def test_cmd_digest_generate_with_notifications(capsys):
     )
     with (
         patch("riva_agent.digest.generator.collect_digest_context"),
-        patch("riva_agent.digest.generator.generate_digest") as mock_gen,
+        patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
         patch("riva_agent.digest.dispatcher.dispatch_digest_notifications") as mock_disp,
     ):
         mock_gen.return_value = DigestRecord(
