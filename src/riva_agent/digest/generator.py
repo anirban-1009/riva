@@ -18,9 +18,41 @@ from riva_agent.digest.models import DigestConfig, DigestContext, DigestRecord
 logger = logging.getLogger(__name__)
 
 
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001f1e0-\U0001f1ff"  # flags
+    "\U0001f300-\U0001f5ff"  # symbols & pictographs
+    "\U0001f600-\U0001f64f"  # emoticons
+    "\U0001f680-\U0001f6ff"  # transport & map
+    "\U0001f700-\U0001f77f"  # alchemical
+    "\U0001f780-\U0001f7ff"  # geometric extended
+    "\U0001f800-\U0001f8ff"  # supplemental arrows-c
+    "\U0001f900-\U0001f9ff"  # supplemental symbols & pictographs
+    "\U0001fa00-\U0001faff"  # symbols & pictographs extended-a
+    "\u2300-\u23ff"  # misc technical (clocks, etc.)
+    "\u2600-\u26ff"  # misc symbols
+    "\u2700-\u27bf"  # dingbats
+    "\ufe0f"  # variation selector-16
+    "\u200d"  # zero-width joiner
+    "\u20e3"  # combining enclosing keycap
+    "]+",
+    flags=re.UNICODE,
+)
+
+
 def strip_thinking_tags(text: str) -> str:
     """Remove <think>...</think> reasoning blocks from text to keep final output clean."""
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+
+def strip_emojis(text: str) -> str:
+    """Remove emoji characters and tidy any resulting extra spacing."""
+    cleaned = _EMOJI_RE.sub("", text)
+    cleaned = re.sub(r"^(#+) +", r"\1 ", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^([ \t]*[-*] ) +", r"\1", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    lines = [line.lstrip(" \t") if not re.match(r"^[ \t]+[-*]\s", line) else line for line in cleaned.splitlines()]
+    return "\n".join(line.rstrip() for line in lines).strip()
 
 
 def collect_digest_context(
@@ -79,57 +111,60 @@ def collect_digest_context(
 
 
 def build_digest_prompt(context: DigestContext) -> list[dict[str, str]]:
-    """Assemble system and user messages instructing the LLM to generate a personalized briefing."""
+    """Assemble system and user messages instructing the LLM to write a natural daily check-in."""
     system_instruction = (
-        "You are Riva, a private personal assistant. Generate a high-signal, personal daily digest "
-        "and morning briefing for the user based strictly on their active goals, constraints, recent "
-        "conversations, and pending memory candidates.\n\n"
-        "Guidelines:\n"
-        "- Format as clean GitHub-style Markdown with clear sections.\n"
-        "- Include: 1) Active Priorities & Goals, 2) Recent Context & Momentum, "
-        "3) Pending Memory Review (if any candidates exist, mention 'riva memory accept <id>' or 'reject'), "
-        "and 4) Actionable Recommendations.\n"
-        "- When external knowledge, tech highlights, or MCP insights are present, synthesize them into recommendations "
-        "and cite sources using markdown links or path references.\n"
-        "- Keep it concise, high-signal, and personal. Do not include boilerplate fluff or generic filler."
+        "You are Riva, a thoughtful personal assistant writing a short, normal daily message "
+        "to send to the user over chat.\n\n"
+        "Focus on two things:\n"
+        "1. What's up ahead: priorities, goals, and things coming up based on their recent chats.\n"
+        "2. What to watch out for: constraints, potential blockers, reminders, or anything worth keeping in mind.\n\n"
+        "Style rules:\n"
+        "- Write like a helpful, grounded person sending a brief message — plain paragraphs or short bullets.\n"
+        "- Never use emojis.\n"
+        "- Never use technical jargon, system terms (like MCP, SQLite, fallback, memory candidates, or IDs), "
+        "CLI commands, or stiff report headings.\n"
+        "- If there are unconfirmed personal notes to double-check, ask casually in plain English "
+        "if you should remember them.\n"
+        "- If outside updates or links are provided, weave only the genuinely useful ones in naturally.\n"
+        "- Keep it concise, warm, and specific to what the user actually has going on."
     )
 
     context_lines = [f"Date: {context.date}"]
 
     if context.profile_goals:
-        context_lines.append("\n[Active Goals]")
+        context_lines.append("\n[Goals]")
         for g in context.profile_goals:
             context_lines.append(f"- {g['key']}: {g['value']}")
 
     if context.profile_constraints:
-        context_lines.append("\n[Key Constraints]")
+        context_lines.append("\n[Things to keep in mind]")
         for c in context.profile_constraints:
             context_lines.append(f"- {c['key']}: {c['value']}")
 
     if context.profile_facts:
-        context_lines.append("\n[Durable Profile Facts]")
+        context_lines.append("\n[Background context]")
         for f in context.profile_facts:
             context_lines.append(f"- {f['key']}: {f['value']}")
 
     if context.recent_turns:
-        context_lines.append("\n[Recent Conversation Turns]")
+        context_lines.append("\n[Recent chats]")
         for t in context.recent_turns[-10:]:
-            context_lines.append(f"[{t['role']}]: {t['content'][:250]}")
+            context_lines.append(f"{t['role']}: {t['content'][:250]}")
 
     if context.pending_memories:
-        context_lines.append("\n[Pending Memory Candidates Awaiting Review]")
+        context_lines.append("\n[Notes to double-check with the user]")
         for p in context.pending_memories:
-            context_lines.append(f'- ID {p["id"]}: "{p["fact"]}" (Source: {p.get("source", "")[:100]})')
+            context_lines.append(f"- {p['fact']}")
 
     if context.external_insights:
-        context_lines.append("\n[External Knowledge & Tech Highlights (MCP)]")
+        context_lines.append("\n[Outside updates]")
         for item in context.external_insights:
             context_lines.append(f"- {item}")
 
     user_prompt = (
-        "Here is my current profile and context:\n"
+        "Here is what you know so far:\n"
         + "\n".join(context_lines)
-        + f"\n\nPlease generate my daily briefing for {context.date}."
+        + f"\n\nWrite a short, normal message for {context.date} about what's up ahead and what to watch out for."
     )
 
     return [
@@ -164,8 +199,65 @@ async def enrich_context_with_mcp(
             if item.url:
                 notion_str += f" ({item.url})"
             context.external_insights.append(notion_str)
+        logger.info(
+            "Enriched digest with %d MCP insight(s) (%d trend(s), %d Notion item(s)).",
+            len(context.external_insights),
+            len(briefing.trends),
+            len(briefing.notion_items),
+        )
     except Exception as exc:
         logger.warning("Failed to enrich digest with MCP insights: %s", exc)
+
+
+def generate_offline_fallback_content(context: DigestContext, title: str) -> str:
+    """Generate a plain, readable check-in from saved local context when the LLM is unreachable."""
+    lines = [
+        title,
+        "",
+        "Quick note — I couldn't reach the assistant right now, so here is a simple rundown from your saved notes.",
+        "",
+        "What's up ahead:",
+    ]
+    if context.profile_goals:
+        for g in context.profile_goals:
+            lines.append(f"- {g['key']}: {g['value']}")
+    else:
+        lines.append("- Nothing specific on your goal list yet.")
+
+    if context.profile_facts:
+        lines.extend(["", "Keep in mind from your notes:"])
+        for f in context.profile_facts:
+            lines.append(f"- {f['key']}: {f['value']}")
+
+    if context.recent_turns:
+        recent_snippets = [t["content"] for t in context.recent_turns if t.get("role") == "user"][-3:]
+        if recent_snippets:
+            lines.extend(["", "From your recent chats:"])
+            for snippet in recent_snippets:
+                snip = snippet.strip().replace("\n", " ")
+                if len(snip) > 80:
+                    snip = snip[:77] + "..."
+                lines.append(f'- "{snip}"')
+
+    watch_items: list[str] = []
+    for c in context.profile_constraints:
+        watch_items.append(f"{c['key']}: {c['value']}")
+    for p in context.pending_memories:
+        watch_items.append(f"Double-check whether to remember: {p['fact']}")
+
+    lines.extend(["", "What to watch out for:"])
+    if watch_items:
+        for item in watch_items:
+            lines.append(f"- {item}")
+    else:
+        lines.append("- Nothing urgent flagged right now.")
+
+    if context.external_insights:
+        lines.extend(["", "Worth a look:"])
+        for insight in context.external_insights:
+            lines.append(f"- {insight}")
+
+    return "\n".join(lines)
 
 
 async def generate_digest_async(
@@ -194,41 +286,69 @@ async def generate_digest_async(
     if dry_run:
         insights_section = ""
         if ctx.external_insights:
-            insights_section = f"\n\n### 🌐 External Insights (MCP) ({len(ctx.external_insights)})\n" + "\n".join(
-                f"- {item}" for item in ctx.external_insights
-            )
-        insights_section = ""
-        if ctx.external_insights:
-            insights_section = f"\n\n### 🌐 External Insights (MCP) ({len(ctx.external_insights)})\n" + "\n".join(
+            insights_section = f"\n\n### External Insights (MCP) ({len(ctx.external_insights)})\n" + "\n".join(
                 f"- {item}" for item in ctx.external_insights
             )
         content_markdown = (
-            f"# 🌅 {title}\n\n"
+            f"# {title}\n\n"
             f"*(Dry-run preview generated at {now_utc.isoformat()})*\n\n"
-            f"### 🎯 Goals ({len(ctx.profile_goals)})\n"
+            f"### Goals ({len(ctx.profile_goals)})\n"
             + "\n".join(f"- **{g['key']}**: {g['value']}" for g in ctx.profile_goals)
-            + f"\n\n### 📝 Pending Memories ({len(ctx.pending_memories)})\n"
+            + f"\n\n### Pending Memories ({len(ctx.pending_memories)})\n"
             + "\n".join(f"- [ID {p['id']}] {p['fact']}" for p in ctx.pending_memories)
             + insights_section
-            + "\n\n### 💡 Status\nRiva dry-run digest completed successfully."
+            + "\n\n### Status\nDry-run preview ready (no files were written or notifications sent)."
         )
     else:
-        if provider is None:
+        messages = build_digest_prompt(ctx)
+        content_markdown = None
+
+        # 1. Primary provider
+        active_provider = provider
+        if active_provider is None:
             backend_url = config.OPENAI_BASE_URL if config.PROVIDER == "openai" else config.OLLAMA_BASE_URL
-            provider = create_provider(
+            active_provider = create_provider(
                 config.PROVIDER,
                 model=config.ASSISTANT_MODEL,
                 base_url=backend_url,
                 api_key=config.OPENAI_API_KEY,
             )
 
-        messages = build_digest_prompt(ctx)
-        raw_output = await provider.chat_async(
-            messages,
-            temperature=0.7,
-            max_tokens=1500,
-        )
-        content_markdown = strip_thinking_tags(raw_output)
+        try:
+            raw_output = await active_provider.chat_async(
+                messages,
+                temperature=0.7,
+                max_tokens=1500,
+            )
+            content_markdown = strip_emojis(strip_thinking_tags(raw_output))
+            if not content_markdown:
+                raise ValueError("Primary LLM provider returned empty content")
+        except Exception as primary_err:
+            logger.warning("Primary LLM provider failed: %s", primary_err)
+
+            # 2. Ollama fallback (if primary provider was not Ollama and caller did not force provider)
+            if config.PROVIDER != "ollama" and provider is None:
+                try:
+                    logger.info("Attempting fallback to local Ollama daemon...")
+                    ollama_prov = create_provider(
+                        "ollama",
+                        model=config.OLLAMA_MODEL,
+                        base_url=config.OLLAMA_BASE_URL,
+                    )
+                    raw_output = await ollama_prov.chat_async(
+                        messages,
+                        temperature=0.7,
+                        max_tokens=1500,
+                    )
+                    content_markdown = strip_emojis(strip_thinking_tags(raw_output))
+                    logger.info("Successfully synthesized digest via Ollama fallback.")
+                except Exception as ollama_err:
+                    logger.warning("Ollama fallback also failed: %s", ollama_err)
+
+            # 3. Deterministic offline template fallback
+            if not content_markdown:
+                logger.info("Generating deterministic offline digest briefing.")
+                content_markdown = generate_offline_fallback_content(ctx, title)
 
     # Prepare file write with YAML frontmatter
     frontmatter = {
@@ -315,14 +435,14 @@ def read_digest(filepath_or_id: str | Path, output_dir: Path | None = None) -> D
     dir_path = output_dir or DigestConfig.from_env_or_config().output_dir
     target_path = Path(filepath_or_id)
 
-    if not target_path.exists():
+    if not target_path.is_file():
         # Try finding in output_dir
         candidate = dir_path / filepath_or_id
-        if candidate.exists():
+        if candidate.is_file():
             target_path = candidate
         else:
             # Try matching *-digest.md with date/id prefix
-            matches = list(dir_path.glob(f"*{filepath_or_id}*.md"))
+            matches = sorted((p for p in dir_path.glob(f"*{filepath_or_id}*.md") if p.is_file()), reverse=True)
             if matches:
                 target_path = matches[0]
             else:

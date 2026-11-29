@@ -1,6 +1,8 @@
 import logging
+import os
 import shutil
 import subprocess
+import time
 
 from riva_agent.digest.models import DigestConfig, DigestRecord, NotificationResult
 
@@ -45,14 +47,22 @@ def _split_text_chunks(text: str, max_chars: int = SIGNAL_CHUNK_MAX_CHARS) -> li
     return final_chunks
 
 
+def _is_ambiguous_delivery_error(err_detail: str) -> bool:
+    """Return True if an OpenClaw error indicates the message may already be enqueued upstream."""
+    lowered = err_detail.lower()
+    return any(marker in lowered for marker in ("exceeded deadline", "deadline", "timed out", "timeout"))
+
+
 def send_signal_message(
     recipient: str,
     message: str,
     *,
     dry_run: bool = False,
     timeout: float = 30.0,
+    max_retries: int = 3,
+    retry_delay: float | None = None,
 ) -> NotificationResult:
-    """Send an E2EE message over Signal using OpenClaw's CLI bridge."""
+    """Send an E2EE message over Signal using OpenClaw's CLI bridge with automatic retries."""
     if not recipient or not recipient.strip():
         return NotificationResult(
             channel="signal",
@@ -85,6 +95,8 @@ def send_signal_message(
             error="openclaw_not_found",
         )
 
+    delay = 0.0 if "PYTEST_CURRENT_TEST" in os.environ else (3.0 if retry_delay is None else retry_delay)
+    attempts = max(1, max_retries)
     sent_count = 0
     for idx, chunk in enumerate(chunks, 1):
         prefix = f"({idx}/{len(chunks)})\n\n" if len(chunks) > 1 else ""
@@ -102,40 +114,82 @@ def send_signal_message(
             payload,
         ]
 
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            if proc.returncode != 0:
+        chunk_sent = False
+        last_error = ""
+
+        for attempt in range(1, attempts + 1):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+                if proc.returncode == 0:
+                    chunk_sent = True
+                    sent_count += 1
+                    break
+
                 err_detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-                logger.error("Signal delivery failed via OpenClaw: %s", err_detail)
+                if _is_ambiguous_delivery_error(err_detail):
+                    logger.error(
+                        "Signal delivery returned ambiguous deadline/timeout error "
+                        "(not retrying to avoid duplicates): %s",
+                        err_detail,
+                    )
+                    return NotificationResult(
+                        channel="signal",
+                        success=False,
+                        message=(
+                            f"Failed sending chunk {idx}/{len(chunks)} "
+                            f"(ambiguous outcome; message may still have been enqueued): {err_detail}"
+                        ),
+                        error=err_detail,
+                    )
+
+                last_error = err_detail
+                logger.warning(
+                    "Signal delivery attempt %d/%d failed via OpenClaw: %s",
+                    attempt,
+                    max_retries,
+                    err_detail,
+                )
+            except subprocess.TimeoutExpired:
+                err_msg = (
+                    f"Timed out after {timeout}s while sending Signal message to {clean_recipient} "
+                    "(message may still have been enqueued)"
+                )
+                logger.error("%s; not retrying to avoid duplicates", err_msg)
                 return NotificationResult(
                     channel="signal",
                     success=False,
-                    message=f"Failed sending chunk {idx}/{len(chunks)}: {err_detail}",
-                    error=err_detail,
+                    message=err_msg,
+                    error="timeout",
                 )
-            sent_count += 1
-        except subprocess.TimeoutExpired:
-            err_msg = f"Timed out after {timeout}s while sending Signal message to {clean_recipient}"
-            logger.error(err_msg)
-            return NotificationResult(
-                channel="signal",
-                success=False,
-                message=err_msg,
-                error="timeout",
+            except Exception as e:
+                last_error = f"Unexpected error executing openclaw: {e}"
+                logger.warning(
+                    "Signal delivery attempt %d/%d encountered unexpected error: %s",
+                    attempt,
+                    max_retries,
+                    last_error,
+                )
+
+            if attempt < attempts and delay > 0:
+                time.sleep(delay)
+
+        if not chunk_sent:
+            logger.error(
+                "Signal delivery permanently failed for chunk %d/%d: %s",
+                idx,
+                len(chunks),
+                last_error,
             )
-        except Exception as e:
-            err_msg = f"Unexpected error executing openclaw: {e}"
-            logger.error(err_msg)
             return NotificationResult(
                 channel="signal",
                 success=False,
-                message=err_msg,
-                error=str(e),
+                message=f"Failed sending chunk {idx}/{len(chunks)} after {attempts} attempt(s): {last_error}",
+                error=last_error,
             )
 
     return NotificationResult(
@@ -189,6 +243,14 @@ def send_macos_notification(
         return NotificationResult(channel="macos", success=False, message=str(e), error=str(e))
 
 
+def _format_signal_payload(record: DigestRecord, cfg: DigestConfig) -> str:
+    """Format the Signal notification body based on whether full digest content is enabled."""
+    if cfg.signal_send_full:
+        return record.content_markdown
+    location = f"Saved to {record.filepath}" if record.filepath else "Kept in memory only"
+    return f"{record.title}\n\n{location}"
+
+
 def dispatch_digest_notifications(
     record: DigestRecord,
     config_obj: DigestConfig | None = None,
@@ -204,7 +266,7 @@ def dispatch_digest_notifications(
     if force_channel == "macos":
         res = send_macos_notification(
             title=record.title,
-            message=f"Digest ready at: {record.filepath or 'in-memory'}",
+            message=f"Saved to {record.filepath}" if record.filepath else "Your briefing is ready",
             subtitle=record.date,
             dry_run=dry_run,
         )
@@ -213,14 +275,9 @@ def dispatch_digest_notifications(
         return results
 
     if force_channel == "signal":
-        payload = (
-            record.content_markdown
-            if cfg.signal_send_full
-            else f"🌅 {record.title}\n\nDigest archived at: {record.filepath or 'in-memory'}"
-        )
         res = send_signal_message(
             recipient=cfg.signal_recipient or "",
-            message=payload,
+            message=_format_signal_payload(record, cfg),
             dry_run=dry_run,
         )
         results.append(res)
@@ -232,14 +289,9 @@ def dispatch_digest_notifications(
 
     if cfg.signal_enabled:
         if cfg.signal_recipient:
-            payload = (
-                record.content_markdown
-                if cfg.signal_send_full
-                else f"🌅 {record.title}\n\nDigest archived at: {record.filepath or 'in-memory'}"
-            )
             sig_res = send_signal_message(
                 recipient=cfg.signal_recipient,
-                message=payload,
+                message=_format_signal_payload(record, cfg),
                 dry_run=dry_run,
             )
             results.append(sig_res)
@@ -261,9 +313,7 @@ def dispatch_digest_notifications(
     if cfg.macos_fallback:
         if not signal_succeeded:
             macos_msg = (
-                f"Digest archived at: {record.filepath}"
-                if record.filepath
-                else "Digest generated (Signal not delivered)"
+                f"Saved to {record.filepath}" if record.filepath else "Briefing is ready (Signal delivery failed)"
             )
             mac_res = send_macos_notification(
                 title=record.title,

@@ -155,7 +155,8 @@ Sequenced by dependency, not ambition.
 | **M3 — CLI** | `riva ask`, `riva memory list/forget`. The trust surface from §3.3. | M2 |
 | **M4 — Semantic recall** | Local-embedding vector search over memory, once recency is proven insufficient. | M3 |
 | **M5 — Proactive digests** | Scheduler process, first digest. A second entry point beyond the gateway. Delivered via Signal (E2EE via OpenClaw bridge) with optional local macOS notification fallback; the digest body is written to `~/riva/digests/` as the durable, inspectable record — nothing leaves the machine unencrypted, satisfying §3.1. | M3 |
-| **M6 — First Genie** | One domain, built directly on memory. Protocol extracted afterward, not before. | M4 |
+| **M6 — First Genie** | One domain, built directly on memory. Protocol extracted afterward, not before. Sequenced after M5 in practice: its periodic output doubles as the first real consumer of the M5 scheduler. | M4 |
+| **M7 — Memory lifecycle & trust metrics** | Close the memory loop: separate extraction (broad recall) from classification (durable/ephemeral routing) from lifecycle management (nothing silently lost — proactive pending review, expiry-with-grace, staleness sweeps). Plus a light local-only metrics layer (capture rate, review throughput, recall hits, router drift) surfaced in the digest and `riva metrics status`. The governing distinction: *extraction identifies potentially useful information; classification determines whether it's durable; lifecycle management ensures useful information isn't silently lost.* | M2, M4, M5 |
 
 **Genie priority when M6 arrives**: Lighthouse Genie first. Its data is the least sensitive (public news, papers, repos), which makes it the safest place to learn the integration patterns, and its output is naturally periodic — so it doubles as the first real consumer of the M5 scheduler. Money and Workout carry the sensitive data and should be built once the memory layer has earned trust.
 
@@ -170,6 +171,8 @@ Usage metrics for a one-person product. Reviewed monthly, honestly.
 3. **No repetition** — a month passes without me having to re-tell Riva a core fact about myself.
 4. **Trust** — zero incidents of confidently-wrong recall that I couldn't trace to a source.
 5. **Reliability** — zero mornings lost to Riva being broken.
+
+**Instrumentation (M7, light and local-only)**: §8 metrics are judged honestly, and from M7 they get numbers instead of vibes — capture rate, review throughput, recall hits, and router calibration drift surfaced in the daily digest and `riva metrics status`, all stored locally (§3.1). The instrument is a thermometer, not a dashboard: if measuring ever costs more than the insight, the measurement gets cut.
 
 **The kill signal**: if after v1 I find myself opening a hosted assistant for personal questions out of habit, the memory layer didn't deliver, and the answer is to fix recall quality — not to add Genies.
 

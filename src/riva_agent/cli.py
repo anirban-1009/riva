@@ -546,7 +546,7 @@ def cmd_session_list(args: argparse.Namespace) -> int:
 def cmd_digest_generate(args: argparse.Namespace) -> int:
     """Generate a personal daily digest and optionally dispatch notifications."""
     from riva_agent.digest.dispatcher import dispatch_digest_notifications
-    from riva_agent.digest.generator import collect_digest_context, generate_digest
+    from riva_agent.digest.generator import collect_digest_context, generate_digest_async
     from riva_agent.digest.models import DigestConfig
 
     cfg = DigestConfig.from_env_or_config()
@@ -554,50 +554,60 @@ def cmd_digest_generate(args: argparse.Namespace) -> int:
 
     print(f"Generating Riva digest for {target_date}...")
     mcp_manager = None
-    if getattr(args, "with_mcp", False):
-        from common.mcp.manager import MCPClientManager
-        from riva_agent.mcp.config import get_mcp_servers
 
-        servers = get_mcp_servers()
-        if servers:
-            mcp_manager = MCPClientManager(servers)
-            asyncio.run(mcp_manager.initialize_all())
+    async def _run_digest() -> int:
+        # IMPORTANT: connect_all / generate / close_all must share ONE event
+        # loop. The MCP stdio transport binds subprocess streams to the loop
+        # that spawned them; running connect_all on a separate asyncio.run()
+        # loop leaves the session bound to a closed loop, which hangs the
+        # tool calls and the final teardown indefinitely.
+        nonlocal mcp_manager
+        if getattr(args, "with_mcp", False):
+            from common.mcp.manager import MCPClientManager
+            from riva_agent.mcp.config import get_mcp_servers
 
-    try:
-        ctx = collect_digest_context(date_str=target_date)
-        record = generate_digest(
-            context=ctx,
-            config_obj=cfg,
-            dry_run=args.dry_run,
-            mcp_manager=mcp_manager,
-        )
-        print(f"✔ Digest created: {record.title}")
-        if record.filepath:
-            print(f"  Archive: {record.filepath}")
+            servers = get_mcp_servers()
+            if servers:
+                mcp_manager = MCPClientManager(servers)
+                await mcp_manager.connect_all()
 
-        if args.dry_run:
-            print("\n--- Preview ---\n")
-            print(record.content_markdown)
-            print("\n---------------\n")
-
-        if not args.no_notify:
-            results = dispatch_digest_notifications(
-                record,
+        try:
+            ctx = collect_digest_context(date_str=target_date)
+            record = await generate_digest_async(
+                context=ctx,
                 config_obj=cfg,
                 dry_run=args.dry_run,
-                force_channel=args.channel,
+                mcp_manager=mcp_manager,
             )
-            for res in results:
-                status_icon = "✔" if res.success else "✖"
-                print(f"  {status_icon} [{res.channel.upper()}] {res.message}")
+            print(f"✔ Digest created: {record.title}")
+            if record.filepath:
+                print(f"  Archive: {record.filepath}")
 
-        return 0
-    except Exception as e:
-        print(f"Failed to generate digest: {e}", file=sys.stderr)
-        return 1
-    finally:
-        if mcp_manager:
-            asyncio.run(mcp_manager.close_all())
+            if args.dry_run:
+                print("\n--- Preview ---\n")
+                print(record.content_markdown)
+                print("\n---------------\n")
+
+            if not args.no_notify:
+                results = dispatch_digest_notifications(
+                    record,
+                    config_obj=cfg,
+                    dry_run=args.dry_run,
+                    force_channel=args.channel,
+                )
+                for res in results:
+                    status_icon = "✔" if res.success else "✖"
+                    print(f"  {status_icon} [{res.channel.upper()}] {res.message}")
+
+            return 0
+        except Exception as e:
+            print(f"Failed to generate digest: {e}", file=sys.stderr)
+            return 1
+        finally:
+            if mcp_manager:
+                await mcp_manager.close_all()
+
+    return asyncio.run(_run_digest())
 
 
 def cmd_digest_list(args: argparse.Namespace) -> int:
@@ -640,10 +650,7 @@ def cmd_digest_test_notify(args: argparse.Namespace) -> int:
     channel = args.channel or ("signal" if config.DIGEST_SIGNAL_ENABLED and config.DIGEST_SIGNAL_RECIPIENT else "macos")
     recipient = args.recipient or config.DIGEST_SIGNAL_RECIPIENT
 
-    test_msg = (
-        f"🌅 Riva test notification ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')}): "
-        f"Proactive dispatch bridge is operational."
-    )
+    test_msg = f"Riva test notification ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')}): Notifications are working."
 
     if channel == "signal":
         if not recipient:

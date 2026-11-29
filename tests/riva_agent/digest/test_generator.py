@@ -4,13 +4,16 @@ import pytest
 
 from common.memory.store import PendingMemory, Turn
 from common.profile.store import ProfileEntry
+from riva_agent import config
 from riva_agent.digest.generator import (
     build_digest_prompt,
     collect_digest_context,
     generate_digest,
     generate_digest_async,
+    generate_offline_fallback_content,
     list_digests,
     read_digest,
+    strip_emojis,
     strip_thinking_tags,
 )
 from riva_agent.digest.models import DigestConfig, DigestContext
@@ -20,6 +23,11 @@ def test_strip_thinking_tags():
     raw = "<think>I should organize this well.</think># Daily Briefing\nHere are goals."
     assert strip_thinking_tags(raw) == "# Daily Briefing\nHere are goals."
     assert strip_thinking_tags("No think tags here.") == "No think tags here."
+
+
+def test_strip_emojis():
+    assert strip_emojis("# 🌅 Daily Briefing\n🎯 Focus on today 🚀") == "# Daily Briefing\nFocus on today"
+    assert strip_emojis("No emojis — 21°C today.") == "No emojis — 21°C today."
 
 
 def test_collect_digest_context():
@@ -127,14 +135,15 @@ async def test_generate_digest_async_with_provider(tmp_path):
 
     assert record.date == "2026-11-01"
     assert "internal thought" not in record.content_markdown
-    assert "# 🌅 Daily Briefing\nAll priorities set." in record.content_markdown
+    assert "🌅" not in record.content_markdown
+    assert "# Daily Briefing\nAll priorities set." in record.content_markdown
     assert record.filepath is not None
     assert record.filepath.exists()
 
     content = record.filepath.read_text(encoding="utf-8")
     assert "id: " in content
     assert "date: '2026-11-01'" in content or "date: 2026-11-01" in content
-    assert "# 🌅 Daily Briefing" in content
+    assert "# Daily Briefing" in content
 
 
 def test_generate_digest_sync_wrapper(tmp_path):
@@ -198,3 +207,99 @@ def test_list_and_read_digests(tmp_path):
     assert rec2 is not None
     assert rec2.id == "2026-11-02-def"
     assert rec2.content_markdown == "Content 2"
+
+
+def test_generate_offline_fallback_content():
+    ctx = DigestContext(
+        date="2026-11-04",
+        profile_goals=[{"key": "latency", "value": "<50ms"}],
+        profile_constraints=[{"key": "sleep", "value": "No screens after 10pm"}],
+        profile_facts=[{"key": "city", "value": "Hyderabad"}],
+        recent_turns=[{"role": "user", "content": "How to tune models?"}],
+        pending_memories=[{"id": 7, "fact": "Prefers vim"}],
+        external_insights=["Notion: 2 tasks due"],
+    )
+    content = generate_offline_fallback_content(ctx, "Daily Briefing: 2026-11-04")
+    assert "Daily Briefing: 2026-11-04" in content
+    assert "What's up ahead:" in content
+    assert "What to watch out for:" in content
+    assert "latency:" in content
+    assert "No screens after 10pm" in content
+    assert "Hyderabad" in content
+    assert "How to tune models?" in content
+    assert "Prefers vim" in content
+    assert "Notion: 2 tasks due" in content
+    assert "offline fallback mode" not in content
+
+
+@pytest.mark.asyncio
+async def test_generate_digest_fallback_to_ollama(tmp_path, monkeypatch):
+    cfg = DigestConfig(output_dir=tmp_path)
+    ctx = DigestContext(date="2026-11-04")
+
+    # Mock primary provider failing and ollama provider succeeding
+    mock_primary = MagicMock()
+    mock_primary.chat_async = AsyncMock(side_effect=RuntimeError("Primary connection refused"))
+
+    mock_ollama = MagicMock()
+    mock_ollama.chat_async = AsyncMock(return_value="# 🌅 Ollama Digest\nGenerated successfully.")
+
+    monkeypatch.setattr(config, "PROVIDER", "openai")
+
+    def mock_create_provider(name, **kwargs):
+        if name == "ollama":
+            return mock_ollama
+        return mock_primary
+
+    monkeypatch.setattr("riva_agent.digest.generator.create_provider", mock_create_provider)
+
+    record = await generate_digest_async(context=ctx, config_obj=cfg, dry_run=False)
+    assert record.date == "2026-11-04"
+    assert "🌅" not in record.content_markdown
+    assert "# Ollama Digest" in record.content_markdown
+    assert record.filepath.exists()
+
+
+@pytest.mark.asyncio
+async def test_generate_digest_fallback_to_offline_content(tmp_path, monkeypatch):
+    cfg = DigestConfig(output_dir=tmp_path)
+    ctx = DigestContext(
+        date="2026-11-04",
+        profile_goals=[{"key": "deploy", "value": "Prod release"}],
+    )
+
+    mock_failing = MagicMock()
+    mock_failing.chat_async = AsyncMock(side_effect=RuntimeError("All LLMs offline"))
+
+    monkeypatch.setattr(config, "PROVIDER", "openai")
+    monkeypatch.setattr("riva_agent.digest.generator.create_provider", lambda *args, **kwargs: mock_failing)
+
+    record = await generate_digest_async(context=ctx, config_obj=cfg, dry_run=False)
+    assert record.date == "2026-11-04"
+    assert "What's up ahead:" in record.content_markdown
+    assert "Prod release" in record.content_markdown
+    assert record.filepath.exists()
+
+
+@pytest.mark.asyncio
+async def test_generate_digest_empty_response_triggers_fallback(tmp_path, monkeypatch):
+    cfg = DigestConfig(output_dir=tmp_path)
+    ctx = DigestContext(
+        date="2026-11-04",
+        profile_goals=[{"key": "deploy", "value": "Prod release"}],
+    )
+
+    mock_empty = MagicMock()
+    mock_empty.chat_async = AsyncMock(return_value="<think>only thoughts</think>")
+
+    monkeypatch.setattr(config, "PROVIDER", "ollama")
+    monkeypatch.setattr("riva_agent.digest.generator.create_provider", lambda *args, **kwargs: mock_empty)
+
+    record = await generate_digest_async(context=ctx, config_obj=cfg, dry_run=False)
+    assert "What's up ahead:" in record.content_markdown
+    assert "Prod release" in record.content_markdown
+
+
+def test_read_digest_ignores_directory_path(tmp_path):
+    assert read_digest(tmp_path, output_dir=tmp_path) is None
+    assert read_digest("", output_dir=tmp_path) is None

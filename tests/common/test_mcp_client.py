@@ -155,3 +155,50 @@ async def test_mcp_client_manager_coordination(test_server_config):
 
     finally:
         await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_isolates_stderr_and_virtual_env(tmp_path, monkeypatch, capsys):
+    noisy_script = dedent(
+        """
+        import asyncio
+        import os
+        import sys
+        from mcp.server.mcpserver import MCPServer
+
+        sys.stderr.write("NOISY_STDERR_BANNER\\n")
+        sys.stderr.flush()
+
+        srv = MCPServer("noisy")
+
+        @srv.tool(name="env_check")
+        def env_check() -> str:
+            return os.environ.get("VIRTUAL_ENV", "unset")
+
+        asyncio.run(srv.run_stdio_async())
+        """
+    )
+    monkeypatch.setenv("RIVA_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("VIRTUAL_ENV", "/some/parent/.venv")
+
+    cfg = ServerConfig(
+        name="noisy_srv",
+        transport="stdio",
+        command=sys.executable,
+        args=["-c", noisy_script],
+        timeout=10.0,
+    )
+    client = MCPClient(cfg)
+    try:
+        assert await client.connect() is True
+        res = await client.call_tool("env_check", {})
+        assert res.is_error is False
+        assert "unset" in res.content
+    finally:
+        await client.close()
+
+    captured = capsys.readouterr()
+    assert "NOISY_STDERR_BANNER" not in captured.err
+    log_file = tmp_path / "logs" / "mcp_noisy_srv.log"
+    assert log_file.exists()
+    assert "NOISY_STDERR_BANNER" in log_file.read_text(encoding="utf-8")

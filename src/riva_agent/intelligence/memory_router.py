@@ -28,10 +28,8 @@ class MemoryRouter:
     def __init__(
         self,
         spacy_model: str = "en_core_web_sm",
-        durable_threshold: float = 0.55,
         enable_laya: Optional[bool] = None,
     ):
-        self.durable_threshold = durable_threshold
         if enable_laya is None:
             enable_laya = getattr(config, "MEMORY_ROUTER_LAYA_ENABLED", False)
         self.enable_laya = bool(enable_laya)
@@ -91,6 +89,7 @@ class MemoryRouter:
                 "criteria": ["durable_profile", "momentary_state"],
             }
         }
+
         self.agent = None
         if self.enable_laya:
             try:
@@ -143,7 +142,15 @@ class MemoryRouter:
                 latency_ms=(time.perf_counter() - t0) * 1000,
             )
 
-        # Stage 4: Semantic Arbiter (Laya SLM or Fast Linguistic Heuristic)
+        # Stage 4: Hybrid Semantic Arbiter.
+        # Laya (when enabled) is the primary classifier, but its probabilities are
+        # softened by the checkpoint's calibration temperature (binary buckets run
+        # near T≈1.9), which compresses confident durable facts toward 0.5 — static
+        # identity phrasings it should own ("I prefer X") can fall below any fixed
+        # threshold. Its ephemeral detection is strong, so it is used as an absolute
+        # veto. The deterministic regexes act as corroboration: a durable regex hit
+        # rescues a Laya rejection, and an ephemeral regex hit vetoed a Laya
+        # admission even before Laya existed (kept for the Laya-off path).
         if self.agent is not None:
             laya_out = self.agent.predict(clean, self.laya_schema)
             intent = laya_out.get("answers", {}).get("memory_category", {})
@@ -154,10 +161,11 @@ class MemoryRouter:
             p_durable = probs.get("durable_profile", 0.0)
             p_momentary = probs.get("momentary_state", 0.0)
 
-            # Calibrated decision: durable must win AND beat momentary by a positive margin
-            should_store = (
-                (choice == "durable_profile") and (p_durable > p_momentary) and (p_durable >= self.durable_threshold)
-            )
+            # Laya votes durable only with a positive margin over momentary.
+            laya_durable = (choice == "durable_profile") and (p_durable > p_momentary)
+            is_ephemeral = bool(self.ephemeral_re.search(clean))
+            is_durable_regex = bool(self.durable_re.search(clean))
+            should_store = (is_durable_regex or laya_durable) and not is_ephemeral
         else:
             is_ephemeral = bool(self.ephemeral_re.search(clean))
             is_durable = bool(self.durable_re.search(clean))
