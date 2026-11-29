@@ -1,3 +1,19 @@
+## v1.2.0 (2026-11-29)
+
+### Feat
+
+- implement M7 memory lifecycle separation, metrics monitoring, and M6 hardening
+- add PATH environment variable to launchd plist and bump version to 1.1.0
+
+### Fix
+
+- **digest**: add multi-tier LLM fallback and Signal delivery retries
+- formatting of PATH environment variable in plist generation
+
+### Refactor
+
+- improve MCP client logging and search result parsing in coordinator
+
 ## v1.1.0 (2026-11-01)
 
 ### Feat
