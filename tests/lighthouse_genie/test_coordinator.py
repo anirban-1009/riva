@@ -8,6 +8,7 @@ from lighthouse_genie.coordinator import LighthouseCoordinator
 from lighthouse_genie.models import LighthouseBriefing, NotionItem, TechTrendItem
 
 from common.interfaces.plugin import GenieCoordinator
+from common.mcp.manager import MCPClientManager
 from common.mcp.models import ToolDefinition, ToolResult
 
 
@@ -40,8 +41,8 @@ async def test_fetch_tech_trends_no_manager():
 
 @pytest.mark.asyncio
 async def test_fetch_tech_trends_no_search_tool():
-    mock_mgr = MagicMock()
-    mock_mgr.list_tools.return_value = [
+    mock_mgr = MagicMock(spec=MCPClientManager)
+    mock_mgr.get_all_tools.return_value = [
         ToolDefinition(
             server="fs",
             name="read_file",
@@ -57,7 +58,7 @@ async def test_fetch_tech_trends_no_search_tool():
 
 @pytest.mark.asyncio
 async def test_fetch_tech_trends_json_response():
-    mock_mgr = MagicMock()
+    mock_mgr = MagicMock(spec=MCPClientManager)
     search_tool = ToolDefinition(
         server="brave",
         name="search",
@@ -65,7 +66,7 @@ async def test_fetch_tech_trends_json_response():
         description="Search web",
         parameters={"properties": {"query": {"type": "string"}, "count": {"type": "integer"}}},
     )
-    mock_mgr.list_tools.return_value = [search_tool]
+    mock_mgr.get_all_tools.return_value = [search_tool]
 
     results_data = [
         {"title": "Gemma 4 Released", "url": "https://example.com/gemma4", "snippet": "New model weights"},
@@ -85,7 +86,7 @@ async def test_fetch_tech_trends_json_response():
 
 @pytest.mark.asyncio
 async def test_fetch_tech_trends_markdown_links():
-    mock_mgr = MagicMock()
+    mock_mgr = MagicMock(spec=MCPClientManager)
     search_tool = ToolDefinition(
         server="search",
         name="search",
@@ -93,7 +94,7 @@ async def test_fetch_tech_trends_markdown_links():
         description="Search",
         parameters={"properties": {"query": {}, "max_results": {}}},
     )
-    mock_mgr.list_tools.return_value = [search_tool]
+    mock_mgr.get_all_tools.return_value = [search_tool]
 
     text_content = (
         "Here are search results:\n"
@@ -110,8 +111,51 @@ async def test_fetch_tech_trends_markdown_links():
 
 
 @pytest.mark.asyncio
+async def test_fetch_tech_trends_numbered_ddg_blocks_and_tool_selection():
+    mock_mgr = MagicMock(spec=MCPClientManager)
+    fetch_tool = ToolDefinition(
+        server="search",
+        name="fetch_content",
+        namespaced_name="search__fetch_content",
+        description="Fetch web page",
+        parameters={"properties": {"url": {"type": "string"}}},
+    )
+    search_tool = ToolDefinition(
+        server="search",
+        name="search",
+        namespaced_name="search__search",
+        description="Search web",
+        parameters={"properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}}},
+    )
+    # fetch_content listed before search; coordinator must still pick search__search
+    mock_mgr.get_all_tools.return_value = [fetch_tool, search_tool]
+
+    ddg_output = (
+        "Found 2 search results:\n\n"
+        "1. MLX 0.25 Release\n"
+        "   URL: https://example.com/mlx\n"
+        "   Summary: Faster Apple Silicon inference.\n\n"
+        "2. Local Agents Guide\n"
+        "   URL: https://example.com/agents\n"
+        "   Summary: Practical patterns for local models.\n"
+    )
+    mock_mgr.call_tool = AsyncMock(return_value=ToolResult(name="search__search", content=ddg_output))
+
+    coord = LighthouseCoordinator(mcp_manager=mock_mgr)
+    items = await coord.fetch_tech_trends(query="AI news", limit=5)
+
+    mock_mgr.call_tool.assert_called_once_with("search__search", {"query": "AI news", "max_results": 5})
+    assert len(items) == 2
+    assert items[0].title == "MLX 0.25 Release"
+    assert items[0].url == "https://example.com/mlx"
+    assert items[0].snippet == "Faster Apple Silicon inference."
+    assert items[1].title == "Local Agents Guide"
+    assert items[1].url == "https://example.com/agents"
+
+
+@pytest.mark.asyncio
 async def test_fetch_tech_trends_tool_error():
-    mock_mgr = MagicMock()
+    mock_mgr = MagicMock(spec=MCPClientManager)
     search_tool = ToolDefinition(
         server="search",
         name="search",
@@ -119,7 +163,7 @@ async def test_fetch_tech_trends_tool_error():
         description="Search",
         parameters={},
     )
-    mock_mgr.list_tools.return_value = [search_tool]
+    mock_mgr.get_all_tools.return_value = [search_tool]
     mock_mgr.call_tool = AsyncMock(
         return_value=ToolResult(name="search__search", content="Network timeout", is_error=True)
     )
@@ -131,7 +175,7 @@ async def test_fetch_tech_trends_tool_error():
 
 @pytest.mark.asyncio
 async def test_fetch_notion_updates():
-    mock_mgr = MagicMock()
+    mock_mgr = MagicMock(spec=MCPClientManager)
     notion_tool = ToolDefinition(
         server="notion",
         name="search",
@@ -139,7 +183,7 @@ async def test_fetch_notion_updates():
         description="Search Notion",
         parameters={"properties": {"query": {}, "page_size": {}}},
     )
-    mock_mgr.list_tools.return_value = [notion_tool]
+    mock_mgr.get_all_tools.return_value = [notion_tool]
 
     notion_data = {
         "results": [

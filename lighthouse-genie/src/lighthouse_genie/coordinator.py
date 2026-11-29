@@ -39,28 +39,40 @@ class LighthouseCoordinator:
 
     async def initialize(self) -> None:
         """Initialize the underlying MCP client manager if not already active."""
-        if self.mcp_manager is not None and not self.mcp_manager.clients:
-            await self.mcp_manager.initialize_all()
+        if self.mcp_manager is not None:
+            await self.mcp_manager.connect_all()
+
+    def _list_available_tools(self) -> list[ToolDefinition]:
+        """Return all tools currently exposed by the MCPClientManager."""
+        if not self.mcp_manager:
+            return []
+        if hasattr(self.mcp_manager, "get_all_tools"):
+            return self.mcp_manager.get_all_tools()
+        # Legacy fallback for test doubles using list_tools()
+        if hasattr(self.mcp_manager, "list_tools"):
+            return self.mcp_manager.list_tools()
+        return []
 
     def find_search_tool(self) -> ToolDefinition | None:
         """Locate an available search tool across configured MCP servers."""
-        if not self.mcp_manager:
-            return None
-
-        tools = self.mcp_manager.list_tools()
-        # Prefer exact names or tools with 'search' in tool name
+        tools = self._list_available_tools()
+        search_keywords = ("search", "brave", "duckduckgo", "ddg")
+        # Prefer matching the tool's own name first (avoid picking e.g. search__fetch_content)
+        for t in tools:
+            tool_name_lower = t.name.lower()
+            if any(kw in tool_name_lower for kw in search_keywords):
+                return t
         for t in tools:
             name_lower = t.namespaced_name.lower()
-            if "search" in name_lower or "brave" in name_lower or "duckduckgo" in name_lower:
+            if "fetch" in t.name.lower():
+                continue
+            if any(kw in name_lower for kw in search_keywords):
                 return t
         return None
 
     def find_notion_tool(self) -> ToolDefinition | None:
         """Locate an available Notion tool across configured MCP servers."""
-        if not self.mcp_manager:
-            return None
-
-        tools = self.mcp_manager.list_tools()
+        tools = self._list_available_tools()
         for t in tools:
             name_lower = t.namespaced_name.lower()
             if "notion" in name_lower and ("search" in name_lower or "query" in name_lower):
@@ -144,8 +156,17 @@ class LighthouseCoordinator:
 
         trends_res, notion_res = await asyncio.gather(trends_task, notion_task, return_exceptions=True)
 
-        trends: list[TechTrendItem] = trends_res if isinstance(trends_res, list) else []
-        notion_items: list[NotionItem] = notion_res if isinstance(notion_res, list) else []
+        if isinstance(trends_res, Exception):
+            logger.warning("Failed to fetch MCP tech trends: %s", trends_res)
+            trends: list[TechTrendItem] = []
+        else:
+            trends = trends_res if isinstance(trends_res, list) else []
+
+        if isinstance(notion_res, Exception):
+            logger.warning("Failed to fetch MCP Notion updates: %s", notion_res)
+            notion_items: list[NotionItem] = []
+        else:
+            notion_items = notion_res if isinstance(notion_res, list) else []
 
         citations: list[str] = []
         for trend in trends:
@@ -224,20 +245,68 @@ class LighthouseCoordinator:
         except (json.JSONDecodeError, TypeError):
             pass
 
-        # 2. Fallback: Parse markdown links [Title](URL) or lines
+        # 2. Fallback: Parse markdown links [Title](URL)
         link_matches = re.findall(r"\[([^\]]+)\]\((https?://[^\)]+)\)", content)
         if link_matches:
             for title, url in link_matches[:limit]:
                 items.append(TechTrendItem(title=title.strip(), url=url.strip()))
             return items
 
-        # 3. Fallback: Plain text non-empty lines
+        # 3. Fallback: Parse numbered plain-text blocks (e.g. duckduckgo-mcp-server)
+        numbered_items = self._parse_numbered_search_blocks(content, limit=limit)
+        if numbered_items:
+            return numbered_items
+
+        # 4. Fallback: Plain text non-empty lines
         lines = [line.strip("- * \t\n") for line in content.splitlines() if line.strip()]
         for line in lines[:limit]:
             if line:
                 items.append(TechTrendItem(title=line))
 
         return items
+
+    def _parse_numbered_search_blocks(self, content: str, limit: int = 5) -> list[TechTrendItem]:
+        """Parse numbered plain-text search results (Title / URL / Summary) into TechTrendItems."""
+        entries: list[dict[str, Any]] = []
+        current: dict[str, Any] | None = None
+
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+
+            header_match = re.match(r"^\d+\.\s+(.+)$", line)
+            if header_match:
+                if current is not None:
+                    entries.append(current)
+                current = {"title": header_match.group(1).strip(), "url": "", "snippet_parts": []}
+                continue
+
+            if current is None:
+                continue
+
+            url_match = re.match(r"^URL:\s*(\S+)$", line, re.IGNORECASE)
+            if url_match:
+                current["url"] = url_match.group(1).strip()
+                continue
+
+            snippet_text = re.sub(r"^(?:Summary|Snippet|Description):\s*", "", line, flags=re.IGNORECASE).strip()
+            if snippet_text:
+                current["snippet_parts"].append(snippet_text)
+
+        if current is not None:
+            entries.append(current)
+
+        items = [
+            TechTrendItem(
+                title=e["title"],
+                url=e["url"],
+                snippet=" ".join(e["snippet_parts"]).strip(),
+            )
+            for e in entries
+            if e["url"]
+        ]
+        return items[:limit]
 
     def _parse_notion_results(self, content: str, limit: int = 5) -> list[NotionItem]:
         """Parse raw Notion tool output into structured NotionItems."""
