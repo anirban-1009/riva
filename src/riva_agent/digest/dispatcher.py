@@ -47,6 +47,12 @@ def _split_text_chunks(text: str, max_chars: int = SIGNAL_CHUNK_MAX_CHARS) -> li
     return final_chunks
 
 
+def _is_ambiguous_delivery_error(err_detail: str) -> bool:
+    """Return True if an OpenClaw error indicates the message may already be enqueued upstream."""
+    lowered = err_detail.lower()
+    return any(marker in lowered for marker in ("exceeded deadline", "deadline", "timed out", "timeout"))
+
+
 def send_signal_message(
     recipient: str,
     message: str,
@@ -124,6 +130,22 @@ def send_signal_message(
                     break
 
                 err_detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+                if _is_ambiguous_delivery_error(err_detail):
+                    logger.error(
+                        "Signal delivery returned ambiguous deadline/timeout error "
+                        "(not retrying to avoid duplicates): %s",
+                        err_detail,
+                    )
+                    return NotificationResult(
+                        channel="signal",
+                        success=False,
+                        message=(
+                            f"Failed sending chunk {idx}/{len(chunks)} "
+                            f"(ambiguous outcome; message may still have been enqueued): {err_detail}"
+                        ),
+                        error=err_detail,
+                    )
+
                 last_error = err_detail
                 logger.warning(
                     "Signal delivery attempt %d/%d failed via OpenClaw: %s",
@@ -132,12 +154,16 @@ def send_signal_message(
                     err_detail,
                 )
             except subprocess.TimeoutExpired:
-                last_error = f"Timed out after {timeout}s while executing openclaw"
-                logger.warning(
-                    "Signal delivery attempt %d/%d timed out: %s",
-                    attempt,
-                    max_retries,
-                    last_error,
+                err_msg = (
+                    f"Timed out after {timeout}s while sending Signal message to {clean_recipient} "
+                    "(message may still have been enqueued)"
+                )
+                logger.error("%s; not retrying to avoid duplicates", err_msg)
+                return NotificationResult(
+                    channel="signal",
+                    success=False,
+                    message=err_msg,
+                    error="timeout",
                 )
             except Exception as e:
                 last_error = f"Unexpected error executing openclaw: {e}"

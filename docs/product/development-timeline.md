@@ -22,8 +22,9 @@ gantt
   M4 - Semantic Recall (sqlite-vec)           :done, m4, after v1_done, 7d
   M5 - Proactive Digests (Signal via OpenClaw):done, m5, after m4, 5d
   M6 - MCP Pure Infrastructure & CLI Suite    :done, m6_p1, after m5, 4d
-  M6 - Provider Tool-Calling & Agent Loop     :active, m6_p2, after m6_p1, 5d
-  M6 - Lighthouse Genie via MCP               :m6_p3, after m6_p2, 6d
+  M6 - Provider Tool-Calling & Agent Loop     :done, m6_p2, after m6_p1, 5d
+  M6 - Lighthouse Genie via MCP               :done, m6_p3, after m6_p2, 6d
+  M7 - Memory Lifecycle & Trust Metrics      :m7, after m6_p3, 7d
 ```
 
 ---
@@ -216,7 +217,63 @@ gantt
   - Implemented `lighthouse-genie` (`LighthouseCoordinator`) orchestrating standard MCP tools (search, Notion, GitHub).
   - Enriched proactive morning digests in `generator.py` with live MCP intelligence and added `--with-mcp` CLI flag.
 
+- **M6 Acceptance Sign-Off**:
+  - [x] Stdio & SSE MCP clients with namespacing, error isolation, and health pings verified via self-contained test fixtures.
+  - [x] Bounded ReAct loop with read-only auto-approval and mutating-tool confirmation gate.
+  - [x] Mandatory source citation enforcement (inline markdown links + `### Sources` section).
+  - [x] Assistant Mode dispatches through the agent loop with SSE keep-alive during tool execution.
+  - [x] Pass-through mode remains byte-for-byte with zero MCP overhead (untouched proxy path).
+  - [x] Raw tool payloads tagged `is_synthetic_context` — excluded from vector indexing.
+  - [x] `riva mcp serve` exposes profile/memory/digest tools and resources over stdio & SSE with API-key auth.
+  - [x] Lighthouse Genie orchestrated over standard MCP tools; plugin interface superseded by `GenieCoordinator`.
+  - [x] MCP-enriched digests verified end-to-end (`--with-mcp`).
+
 ---
+
+## Post-M6 Hardening (Ongoing — Week 8+)
+
+Reliability work on the shipped M5 digest pipeline. Not a new milestone — this is the recurring work the [Product Definition §8](product-definition.md#8-success-metrics) "Reliability" metric demands ("zero mornings lost to Riva being broken"). Recorded here so hardening is visible in the roadmap rather than buried in commit history.
+
+- **Multi-tier LLM fallback for digest generation**: primary provider → secondary provider → offline template fallback built directly from local SQLite context (`generate_offline_fallback_content`), so a digest is produced even when no LLM is reachable.
+- **Signal delivery hardening**: bounded retries with exponential backoff for transient failures; ambiguous failures (deadline/timeout — the send may already be enqueued upstream) are *not* retried to avoid duplicate deliveries; automatic chunking of long digests (`SIGNAL_CHUNK_MAX_CHARS`); native `osascript` banner fallback.
+- **Single-event-loop MCP lifecycle in `riva digest generate`**: `connect_all` / generate / `close_all` now share one asyncio loop — the stdio transport binds subprocess streams to the spawning loop, and a second `asyncio.run()` left sessions bound to a closed loop, hanging tool calls and teardown.
+- **Job Hunt MCP insights in digests**: `enrich_context_with_mcp` now also pulls top job matches (`job-hunt-mindmap__get_top_jobs`) alongside Lighthouse Genie insights, rendered as a "Top Job Matches (MCP)" section.
+- **Hybrid admission gate in the memory router** (Nov 24): Laya's ephemeral detection is now an absolute veto, while durable regex hits rescue Laya's calibration-softened rejections; Laya's own durable vote needs only a positive margin. Motivated by the calibration audit: the checkpoint's binary-bucket temperature (~1.9) compresses confident durable facts toward 0.5, and the old absolute threshold silently rejected preference phrasings. Goals and temporary plans (e.g. a short-term training program) are deliberately *not* durable — they belong to the recency window.
+
+---
+
+## Next Phase: M7 — Memory Lifecycle & Trust Metrics (Planned)
+
+**Status**: **PLANNED**
+**Estimated Duration**: ~7 Days
+**Primary Focus**: Close the loop on memory quality. Two hard-earned findings from post-M6 operation shape this phase: candidates can be silently lost, and classification correctness depends on keeping three responsibilities apart.
+
+**Governing principle — three separate responsibilities**:
+
+> Extraction identifies potentially useful information. Classification determines whether it's durable. Lifecycle management ensures useful information isn't silently lost.
+
+Concretely, the current pipeline conflates (1) and (2): the router decides *both* whether a turn is interesting *and* whether it is durable in a single pass, and (3) has no proactive surface at all. M7 separates them:
+
+- **Stage 1 — Extraction (broad, cheap, recall-oriented)**: flag any first-person declarative turn as a candidate (`has_personal_subject` plus a declarative check — drop the question/command bypass when a personal subject is present). Extraction must be high-recall by design; missing a candidate here is unrecoverable.
+- **Stage 2 — Classification (narrow, precise, precision-oriented)**: the existing hybrid arbiter (durable regex ∨ Laya-durable, ephemeral veto) runs *only* on extracted candidates, and its verdict selects a destination: `durable` → profile/pending queue, `ephemeral` → recency window only, `ambiguous` → pending queue with low priority. Nothing is discarded at this stage; classification routes, it does not delete.
+- **Stage 3 — Lifecycle (the trust loop)**: no useful information silently lost:
+  - Proactive surfacing of the pending queue — a "memories awaiting review" section in the daily digest (and optionally a Signal ping), so the 7-day expiry never eats an unreviewed candidate unseen. Discovered the hard way: the job-fact candidate staged on Sep 29 expired unreviewed because nothing ever announced the queue.
+  - Expiry grace instead of hard deletion: expired candidates demote to a searchable "expired" state for one more cycle rather than vanishing.
+  - Periodic staleness sweep: durable facts get a last-confirmed timestamp; the digest can ask the user to confirm or drop facts that haven't been referenced in N days.
+
+- **Lightweight Metrics Monitoring**: a small, local-only measurement layer — no dashboards-as-a-service, just numbers in the digest and CLI, honoring §3.1:
+  - **Capture rate**: candidates extracted per week; classification split (durable / ephemeral / ambiguous).
+  - **Review throughput**: pending accepted vs. rejected vs. expired — the queue must not be a silent graveyard.
+  - **Recall hits**: count of digest/ask responses that cited a stored memory (already partially measurable from hybrid retrieval), targeting Product Definition §8's "once a day Riva uses something it remembered."
+  - **Router calibration drift**: rolling average of Laya's durable-vs-momentary margin on admitted vs. rejected candidates — the early-warning system for the next calibration surprise.
+  - Surface via `riva metrics status` and a metrics block in the daily digest; storage in `~/.riva/metrics.db` (SQLite, consistent with the rest).
+
+- **M7 Exit Criteria**:
+  - [ ] Every first-person declarative turn is either classified or queued — no silent drops.
+  - [ ] Pending queue has a proactive surface (digest section) before expiry can act on it.
+  - [ ] Expired candidates are demoted, never destroyed, for at least one review cycle.
+  - [ ] Metrics land in the digest and `riva metrics status` with zero outbound traffic.
+  - [ ] The three responsibilities remain separable in code: extraction, classification, and lifecycle are independently testable stages.
 
 ## Summary Timeline Table
 
@@ -229,3 +286,5 @@ gantt
 | **Phase 5** | **M4** | Local Vector Search (`sqlite-vec` + local embeddings) | Week 4–5 (Days 22–28) | **COMPLETED** |
 | **Phase 6** | **M5** | Proactive Local Digests (`launchd` + Signal via OpenClaw) | Week 5–6 (Days 29–33) | **COMPLETED** |
 | **Phase 7** | **M6** | Model Context Protocol (MCP) Integration & Lighthouse Genie | Week 6–7 (Days 34–43) | **COMPLETED** |
+| **Hardening** | — | Digest LLM fallback tiers, Signal delivery retry safety, single-loop MCP lifecycle, Job Hunt MCP insights | Week 8+ (ongoing) | **IN PROGRESS** |
+| **Phase 8** | **M7** | Memory Lifecycle (extraction / classification / lifecycle split) & Light Trust Metrics | Week 8–9 (planned, ~7d) | **PLANNED** |

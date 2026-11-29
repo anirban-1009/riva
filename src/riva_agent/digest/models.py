@@ -60,6 +60,7 @@ class DigestContext:
     pending_memories: list[dict[str, Any]] = field(default_factory=list)
     additional_notes: list[str] = field(default_factory=list)
     external_insights: list[str] = field(default_factory=list)
+    job_insights: list[str] = field(default_factory=list)
 
 
 @dataclass
