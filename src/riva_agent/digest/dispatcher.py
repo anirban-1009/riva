@@ -96,6 +96,7 @@ def send_signal_message(
         )
 
     delay = 0.0 if "PYTEST_CURRENT_TEST" in os.environ else (3.0 if retry_delay is None else retry_delay)
+    attempts = max(1, max_retries)
     sent_count = 0
     for idx, chunk in enumerate(chunks, 1):
         prefix = f"({idx}/{len(chunks)})\n\n" if len(chunks) > 1 else ""
@@ -116,7 +117,7 @@ def send_signal_message(
         chunk_sent = False
         last_error = ""
 
-        for attempt in range(1, max_retries + 1):
+        for attempt in range(1, attempts + 1):
             try:
                 proc = subprocess.run(
                     cmd,
@@ -174,7 +175,7 @@ def send_signal_message(
                     last_error,
                 )
 
-            if attempt < max_retries and delay > 0:
+            if attempt < attempts and delay > 0:
                 time.sleep(delay)
 
         if not chunk_sent:
@@ -187,7 +188,7 @@ def send_signal_message(
             return NotificationResult(
                 channel="signal",
                 success=False,
-                message=f"Failed sending chunk {idx}/{len(chunks)} after {max_retries} attempt(s): {last_error}",
+                message=f"Failed sending chunk {idx}/{len(chunks)} after {attempts} attempt(s): {last_error}",
                 error=last_error,
             )
 
@@ -242,6 +243,14 @@ def send_macos_notification(
         return NotificationResult(channel="macos", success=False, message=str(e), error=str(e))
 
 
+def _format_signal_payload(record: DigestRecord, cfg: DigestConfig) -> str:
+    """Format the Signal notification body based on whether full digest content is enabled."""
+    if cfg.signal_send_full:
+        return record.content_markdown
+    location = f"Saved to {record.filepath}" if record.filepath else "Kept in memory only"
+    return f"{record.title}\n\n{location}"
+
+
 def dispatch_digest_notifications(
     record: DigestRecord,
     config_obj: DigestConfig | None = None,
@@ -257,7 +266,7 @@ def dispatch_digest_notifications(
     if force_channel == "macos":
         res = send_macos_notification(
             title=record.title,
-            message=f"Digest ready at: {record.filepath or 'in-memory'}",
+            message=f"Saved to {record.filepath}" if record.filepath else "Your briefing is ready",
             subtitle=record.date,
             dry_run=dry_run,
         )
@@ -266,14 +275,9 @@ def dispatch_digest_notifications(
         return results
 
     if force_channel == "signal":
-        payload = (
-            record.content_markdown
-            if cfg.signal_send_full
-            else f"🌅 {record.title}\n\nDigest archived at: {record.filepath or 'in-memory'}"
-        )
         res = send_signal_message(
             recipient=cfg.signal_recipient or "",
-            message=payload,
+            message=_format_signal_payload(record, cfg),
             dry_run=dry_run,
         )
         results.append(res)
@@ -285,14 +289,9 @@ def dispatch_digest_notifications(
 
     if cfg.signal_enabled:
         if cfg.signal_recipient:
-            payload = (
-                record.content_markdown
-                if cfg.signal_send_full
-                else f"🌅 {record.title}\n\nDigest archived at: {record.filepath or 'in-memory'}"
-            )
             sig_res = send_signal_message(
                 recipient=cfg.signal_recipient,
-                message=payload,
+                message=_format_signal_payload(record, cfg),
                 dry_run=dry_run,
             )
             results.append(sig_res)
@@ -314,9 +313,7 @@ def dispatch_digest_notifications(
     if cfg.macos_fallback:
         if not signal_succeeded:
             macos_msg = (
-                f"Digest archived at: {record.filepath}"
-                if record.filepath
-                else "Digest generated (Signal not delivered)"
+                f"Saved to {record.filepath}" if record.filepath else "Briefing is ready (Signal delivery failed)"
             )
             mac_res = send_macos_notification(
                 title=record.title,

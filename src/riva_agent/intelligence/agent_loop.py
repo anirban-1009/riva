@@ -265,8 +265,11 @@ async def run_agent_loop(
                     is_error=True,
                 )
             else:
+                logger.info("Calling MCP tool '%s'", tc.name)
                 result = await mcp_manager.call_tool(tc.name, tc.arguments)
                 result.tool_call_id = tc.id
+                if result.is_error:
+                    logger.warning("MCP tool '%s' returned an error", tc.name)
 
             if on_tool_result:
                 try:

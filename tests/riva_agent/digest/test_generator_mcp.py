@@ -57,7 +57,7 @@ def test_build_digest_prompt_with_external_insights():
     messages = build_digest_prompt(ctx)
     user_content = messages[1]["content"]
 
-    assert "[External Knowledge & Tech Highlights (MCP)]" in user_content
+    assert "[Outside updates]" in user_content
     assert "Trend: Apple Silicon M4 Pro benchmark" in user_content
     assert "Notion: Reading list" in user_content
 
@@ -83,7 +83,7 @@ async def test_generate_digest_async_with_mcp_dry_run(tmp_path):
             mcp_manager=mock_mgr,
         )
 
-    assert "### 🌐 External Insights (MCP)" in record.content_markdown
+    assert "### External Insights (MCP)" in record.content_markdown
     assert "Gemma 4 Updates" in record.content_markdown
 
 

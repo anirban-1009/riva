@@ -2,7 +2,8 @@ import asyncio
 import logging
 import os
 from contextlib import AsyncExitStack
-from typing import Any
+from pathlib import Path
+from typing import Any, TextIO
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.sse import sse_client
@@ -34,6 +35,33 @@ def extract_tool_result_content(result: Any) -> str:
                 text_parts.append(str(part))
         return "\n".join(text_parts).strip()
     return str(result).strip()
+
+
+def _open_mcp_errlog(server_name: str) -> TextIO:
+    """Open a per-server log file for stdio MCP subprocess stderr, falling back to devnull."""
+    safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in server_name)
+    data_dir = Path(os.environ.get("RIVA_DATA_DIR", Path.home() / ".riva")).expanduser()
+    log_path = data_dir / "logs" / f"mcp_{safe_name}.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        return log_path.open("a", encoding="utf-8")
+    except OSError:
+        return open(os.devnull, "w", encoding="utf-8")
+
+
+def _build_stdio_env(configured_env: dict[str, str]) -> dict[str, str]:
+    """Prepare a clean subprocess environment for stdio MCP servers."""
+    merged_env = dict(os.environ)
+    if "VIRTUAL_ENV" not in configured_env:
+        # Avoid uv mismatch warnings when launching external projects in their own .venv
+        merged_env.pop("VIRTUAL_ENV", None)
+    if "PYTHONWARNINGS" not in configured_env and "PYTHONWARNINGS" not in merged_env:
+        merged_env["PYTHONWARNINGS"] = (
+            "ignore::UserWarning:duckduckgo_mcp_server.server,ignore::UserWarning:mcp.server.mcpserver.context"
+        )
+    if configured_env:
+        merged_env.update(configured_env)
+    return merged_env
 
 
 class MCPClient:
@@ -77,16 +105,15 @@ class MCPClient:
                     if not self.config.command:
                         raise ValueError(f"Server '{self.config.name}' requires a 'command' for stdio transport")
 
-                    merged_env = dict(os.environ)
-                    if self.config.env:
-                        merged_env.update(self.config.env)
-
                     params = StdioServerParameters(
                         command=self.config.command,
                         args=self.config.args,
-                        env=merged_env,
+                        env=_build_stdio_env(self.config.env),
                     )
-                    read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
+                    errlog_file = stack.enter_context(_open_mcp_errlog(self.config.name))
+                    read_stream, write_stream = await stack.enter_async_context(
+                        stdio_client(params, errlog=errlog_file)
+                    )
 
                 elif self.config.transport == ServerTransport.SSE.value:
                     if not self.config.url:

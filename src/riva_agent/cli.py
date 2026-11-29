@@ -650,10 +650,7 @@ def cmd_digest_test_notify(args: argparse.Namespace) -> int:
     channel = args.channel or ("signal" if config.DIGEST_SIGNAL_ENABLED and config.DIGEST_SIGNAL_RECIPIENT else "macos")
     recipient = args.recipient or config.DIGEST_SIGNAL_RECIPIENT
 
-    test_msg = (
-        f"🌅 Riva test notification ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')}): "
-        f"Proactive dispatch bridge is operational."
-    )
+    test_msg = f"Riva test notification ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')}): Notifications are working."
 
     if channel == "signal":
         if not recipient:
