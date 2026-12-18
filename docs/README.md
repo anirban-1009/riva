@@ -12,7 +12,8 @@ The canonical wiki documentation mirrors the files in these categorized director
 docs/
 ├── architecture/         # System design, virtual model routing, and agent capabilities
 │   ├── architecture.md
-│   └── assistant-capabilities.md
+│   ├── assistant-capabilities.md
+│   └── configuration-model.md
 ├── memory/               # Episodic store, semantic recall, and profile routing
 │   ├── semantic-memory-architecture.md
 │   ├── nlp-memory-routing.md
@@ -42,6 +43,7 @@ docs/
 |---|---|
 | [System Architecture](architecture/architecture.md) | Three-layer platform design, virtual model routing, API gateway, and plugin protocol. |
 | [Assistant Capabilities](architecture/assistant-capabilities.md) | Assistant runtime modes, capability matrix, extended-thinking heuristics, and tooling specs. |
+| [Configuration Model](architecture/configuration-model.md) | How config.yml, the environment, and the settings schema combine — the precedence ladder, why pydantic-settings was not used, and how to add a setting. |
 
 ---
 
