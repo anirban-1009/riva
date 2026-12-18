@@ -133,6 +133,26 @@ _digest_config: dict = _config.get("digest") or {}
 _digest_signal_config: dict = _digest_config.get("signal") or {}
 
 
+def _as_float(value: Any, default: float) -> float:
+    """Parse a config value as float, falling back rather than raising.
+
+    These values are resolved at import time, so a malformed entry must not
+    break every CLI command.
+    """
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_int(value: Any, default: int) -> int:
+    """Parse a config value as int, falling back rather than raising."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def get_digest_config(cfg: dict | None = None) -> dict:
     """Resolve digest configuration with environment variable overrides."""
     if cfg is None:
@@ -156,6 +176,17 @@ def get_digest_config(cfg: dict | None = None) -> dict:
         in ("true", "1", "yes"),
         "signal_recipient": recipient,
         "signal_send_full": os.environ.get("RIVA_DIGEST_SIGNAL_SEND_FULL", str(sig_cfg.get("send_full", True))).lower()
+        in ("true", "1", "yes"),
+        "signal_timeout": _as_float(os.environ.get("RIVA_DIGEST_SIGNAL_TIMEOUT", sig_cfg.get("timeout", 30.0)), 30.0),
+        "signal_max_retries": _as_int(
+            os.environ.get("RIVA_DIGEST_SIGNAL_MAX_RETRIES", sig_cfg.get("max_retries", 3)), 3
+        ),
+        "signal_retry_delay": _as_float(
+            os.environ.get("RIVA_DIGEST_SIGNAL_RETRY_DELAY", sig_cfg.get("retry_delay", 3.0)), 3.0
+        ),
+        "signal_retry_on_unknown": os.environ.get(
+            "RIVA_DIGEST_SIGNAL_RETRY_ON_UNKNOWN", str(sig_cfg.get("retry_on_unknown", False))
+        ).lower()
         in ("true", "1", "yes"),
         "macos_fallback": os.environ.get("RIVA_DIGEST_MACOS_FALLBACK", str(d_cfg.get("macos_fallback", True))).lower()
         in ("true", "1", "yes"),

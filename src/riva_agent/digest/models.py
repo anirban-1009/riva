@@ -19,6 +19,10 @@ class DigestConfig:
     signal_enabled: bool = True
     signal_recipient: str | None = None
     signal_send_full: bool = True
+    signal_timeout: float = 30.0
+    signal_max_retries: int = 3
+    signal_retry_delay: float = 3.0
+    signal_retry_on_unknown: bool = False
     macos_fallback: bool = True
 
     @classmethod
@@ -32,6 +36,10 @@ class DigestConfig:
             signal_enabled=resolved["signal_enabled"],
             signal_recipient=resolved["signal_recipient"],
             signal_send_full=resolved["signal_send_full"],
+            signal_timeout=resolved["signal_timeout"],
+            signal_max_retries=resolved["signal_max_retries"],
+            signal_retry_delay=resolved["signal_retry_delay"],
+            signal_retry_on_unknown=resolved["signal_retry_on_unknown"],
             macos_fallback=resolved["macos_fallback"],
         )
 

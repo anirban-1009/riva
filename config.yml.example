@@ -74,6 +74,15 @@ digest:
     enabled: true                      # Dispatch proactive digests via OpenClaw Signal bridge
     recipient: ""                      # User's E.164 phone number (e.g. "+1234567890") or Signal handle
     send_full: true                    # true: sends formatted digest; false: sends summary notification with file path
+    timeout: 30.0                      # Seconds allowed for the openclaw CLI invocation before it is killed
+    max_retries: 3                     # Attempts for a definitive delivery failure
+    retry_delay: 3.0                   # Seconds between retry attempts
+    retry_on_unknown: false            # Retry ambiguous deadline/timeout outcomes too.
+                                       # Note: the OpenClaw Signal plugin applies its own 10s request
+                                       # deadline to the local signal-cli bridge. When it expires the
+                                       # message may already be enqueued, so retrying risks a duplicate
+                                       # Signal message. Leave false unless a fallback channel is not
+                                       # enough and duplicates are acceptable.
   macos_fallback: true                 # Trigger native macOS banner (osascript) if Signal fails or is unconfigured
 
 # Model Context Protocol (MCP) Integrations (Phase 7 / M6)

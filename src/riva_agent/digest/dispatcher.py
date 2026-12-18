@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import shutil
@@ -10,6 +11,18 @@ logger = logging.getLogger(__name__)
 
 # Typical comfortable limit for a single Signal text bubble
 SIGNAL_CHUNK_MAX_CHARS = 3800
+
+# Delivery outcomes. "unknown" is the important one: the bridge may have
+# accepted the message even though the invocation did not report success, so
+# retrying it risks delivering a duplicate.
+OUTCOME_DELIVERED = "delivered"
+OUTCOME_FAILED = "failed"
+OUTCOME_UNKNOWN = "unknown"
+
+_AMBIGUOUS_MARKERS = ("exceeded deadline", "deadline", "timed out", "timeout")
+
+_DELIVERED_STATUS_VALUES = ("sent", "delivered", "ok", "success", "queued", "accepted")
+_FAILED_STATUS_VALUES = ("failed", "error", "undelivered", "rejected", "invalid")
 
 
 def _split_text_chunks(text: str, max_chars: int = SIGNAL_CHUNK_MAX_CHARS) -> list[str]:
@@ -50,7 +63,95 @@ def _split_text_chunks(text: str, max_chars: int = SIGNAL_CHUNK_MAX_CHARS) -> li
 def _is_ambiguous_delivery_error(err_detail: str) -> bool:
     """Return True if an OpenClaw error indicates the message may already be enqueued upstream."""
     lowered = err_detail.lower()
-    return any(marker in lowered for marker in ("exceeded deadline", "deadline", "timed out", "timeout"))
+    return any(marker in lowered for marker in _AMBIGUOUS_MARKERS)
+
+
+def _extract_json_result(stdout: str) -> dict | None:
+    """Extract the result object emitted by `openclaw message send --json`.
+
+    OpenClaw may print progress lines around the result, so fall back to
+    scanning lines from the end and taking the last decodable object. Returns
+    None when the output carries no JSON at all (older builds, or plain text),
+    in which case callers fall back to exit code and error text.
+    """
+    text = (stdout or "").strip()
+    if not text:
+        return None
+
+    for candidate in [text, *reversed(text.splitlines())]:
+        candidate = candidate.strip()
+        if not candidate.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _json_outcome(result: dict) -> str | None:
+    """Map a parsed `--json` result to an outcome, or None if it is inconclusive."""
+    for key in ("delivered", "sent", "success", "ok"):
+        value = result.get(key)
+        if isinstance(value, bool):
+            return OUTCOME_DELIVERED if value else OUTCOME_FAILED
+
+    for key in ("status", "state", "outcome", "result"):
+        value = result.get(key)
+        if not isinstance(value, str):
+            continue
+        lowered = value.strip().lower()
+        if lowered in _DELIVERED_STATUS_VALUES:
+            return OUTCOME_DELIVERED
+        if lowered in _FAILED_STATUS_VALUES:
+            return OUTCOME_FAILED
+    return None
+
+
+def _error_detail(returncode: int, result: dict | None, stdout: str, stderr: str) -> str:
+    """Pick the most informative error text for a non-successful invocation.
+
+    Deliberately avoids dumping a whole JSON blob into the ambiguity check: a
+    field such as `timeoutMs` would otherwise read as a timeout marker.
+    """
+    if stderr and stderr.strip():
+        return stderr.strip()
+    if result is not None:
+        for key in ("error", "message", "reason", "detail"):
+            value = result.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return f"exit code {returncode}"
+    return (stdout or "").strip() or f"exit code {returncode}"
+
+
+def _classify_outcome(returncode: int, stdout: str, stderr: str) -> tuple[str, str, dict | None]:
+    """Classify a finished `openclaw` invocation into a delivery outcome.
+
+    A zero exit code is authoritative — OpenClaw reports success only after the
+    bridge accepted the message. A non-zero exit is classified from the JSON
+    result when it is conclusive, and otherwise from the error text. Ambiguity
+    is checked before a definitive failure so that an unknown outcome is never
+    mistaken for a safe-to-retry one.
+    """
+    result = _extract_json_result(stdout)
+    detail = _error_detail(returncode, result, stdout, stderr)
+
+    if returncode == 0:
+        return OUTCOME_DELIVERED, detail, result
+
+    if _is_ambiguous_delivery_error(detail):
+        return OUTCOME_UNKNOWN, detail, result
+
+    if result is not None:
+        outcome = _json_outcome(result)
+        if outcome is not None:
+            return outcome, detail, result
+        logger.warning("Unrecognized openclaw --json result: %s", result)
+
+    return OUTCOME_FAILED, detail, result
 
 
 def send_signal_message(
@@ -61,8 +162,16 @@ def send_signal_message(
     timeout: float = 30.0,
     max_retries: int = 3,
     retry_delay: float | None = None,
+    retry_on_unknown: bool = False,
 ) -> NotificationResult:
-    """Send an E2EE message over Signal using OpenClaw's CLI bridge with automatic retries."""
+    """Send an E2EE message over Signal using OpenClaw's CLI bridge with automatic retries.
+
+    Definitive failures are retried up to `max_retries`. Outcomes that are
+    genuinely unknowable — a deadline or timeout, where the bridge may already
+    have enqueued the message — are not retried by default, because a duplicate
+    Signal message is worse than a miss. Set `retry_on_unknown` to trade that
+    duplicate risk for a higher delivery rate.
+    """
     if not recipient or not recipient.strip():
         return NotificationResult(
             channel="signal",
@@ -95,7 +204,11 @@ def send_signal_message(
             error="openclaw_not_found",
         )
 
-    delay = 0.0 if "PYTEST_CURRENT_TEST" in os.environ else (3.0 if retry_delay is None else retry_delay)
+    # Tests never sleep; the delay is a production-only concern.
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        delay = 0.0
+    else:
+        delay = 3.0 if retry_delay is None else retry_delay
     attempts = max(1, max_retries)
     sent_count = 0
     for idx, chunk in enumerate(chunks, 1):
@@ -112,10 +225,16 @@ def send_signal_message(
             clean_recipient,
             "--message",
             payload,
+            # Structured result, so the outcome is read rather than guessed
+            # from an error string.
+            "--json",
         ]
 
         chunk_sent = False
         last_error = ""
+        err_detail = ""
+        raw_result: dict | None = None
+        outcome = OUTCOME_FAILED
 
         for attempt in range(1, attempts + 1):
             try:
@@ -125,47 +244,15 @@ def send_signal_message(
                     text=True,
                     timeout=timeout,
                 )
-                if proc.returncode == 0:
-                    chunk_sent = True
-                    sent_count += 1
-                    break
-
-                err_detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-                if _is_ambiguous_delivery_error(err_detail):
-                    logger.error(
-                        "Signal delivery returned ambiguous deadline/timeout error "
-                        "(not retrying to avoid duplicates): %s",
-                        err_detail,
-                    )
-                    return NotificationResult(
-                        channel="signal",
-                        success=False,
-                        message=(
-                            f"Failed sending chunk {idx}/{len(chunks)} "
-                            f"(ambiguous outcome; message may still have been enqueued): {err_detail}"
-                        ),
-                        error=err_detail,
-                    )
-
-                last_error = err_detail
-                logger.warning(
-                    "Signal delivery attempt %d/%d failed via OpenClaw: %s",
-                    attempt,
-                    max_retries,
-                    err_detail,
-                )
             except subprocess.TimeoutExpired:
-                err_msg = (
+                # OpenClaw ran but did not answer in time, so the bridge may
+                # still have enqueued the message: unknown, not failed.
+                outcome = OUTCOME_UNKNOWN
+                err_detail = (
                     f"Timed out after {timeout}s while sending Signal message to {clean_recipient} "
                     "(message may still have been enqueued)"
                 )
-                logger.error("%s; not retrying to avoid duplicates", err_msg)
-                return NotificationResult(
-                    channel="signal",
-                    success=False,
-                    message=err_msg,
-                    error="timeout",
-                )
+                raw_result = None
             except Exception as e:
                 last_error = f"Unexpected error executing openclaw: {e}"
                 logger.warning(
@@ -174,7 +261,53 @@ def send_signal_message(
                     max_retries,
                     last_error,
                 )
+                if attempt < attempts and delay > 0:
+                    time.sleep(delay)
+                continue
+            else:
+                outcome, err_detail, raw_result = _classify_outcome(proc.returncode, proc.stdout, proc.stderr)
 
+            if outcome == OUTCOME_DELIVERED:
+                chunk_sent = True
+                sent_count += 1
+                break
+
+            if outcome == OUTCOME_UNKNOWN:
+                if retry_on_unknown and attempt < attempts:
+                    logger.warning(
+                        "Signal delivery attempt %d/%d returned an ambiguous outcome; retrying "
+                        "because retry_on_unknown is enabled: %s",
+                        attempt,
+                        max_retries,
+                        err_detail,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                logger.error(
+                    "Signal delivery returned ambiguous deadline/timeout error (not retrying to avoid duplicates): %s",
+                    err_detail,
+                )
+                return NotificationResult(
+                    channel="signal",
+                    success=False,
+                    message=(
+                        f"Failed sending chunk {idx}/{len(chunks)} "
+                        f"(ambiguous outcome; message may still have been enqueued): {err_detail}"
+                    ),
+                    error=err_detail,
+                )
+
+            # OUTCOME_FAILED: a definitive failure, so retrying cannot duplicate.
+            last_error = err_detail
+            logger.warning(
+                "Signal delivery attempt %d/%d failed via OpenClaw: %s",
+                attempt,
+                max_retries,
+                err_detail,
+            )
+            if raw_result is not None:
+                logger.warning("openclaw --json result for the failed attempt: %s", raw_result)
             if attempt < attempts and delay > 0:
                 time.sleep(delay)
 
@@ -251,6 +384,24 @@ def _format_signal_payload(record: DigestRecord, cfg: DigestConfig) -> str:
     return f"{record.title}\n\n{location}"
 
 
+def _send_signal_with_config(
+    record: DigestRecord,
+    cfg: DigestConfig,
+    *,
+    dry_run: bool,
+) -> NotificationResult:
+    """Send a digest over Signal using the delivery policy from configuration."""
+    return send_signal_message(
+        recipient=cfg.signal_recipient or "",
+        message=_format_signal_payload(record, cfg),
+        dry_run=dry_run,
+        timeout=cfg.signal_timeout,
+        max_retries=cfg.signal_max_retries,
+        retry_delay=cfg.signal_retry_delay,
+        retry_on_unknown=cfg.signal_retry_on_unknown,
+    )
+
+
 def dispatch_digest_notifications(
     record: DigestRecord,
     config_obj: DigestConfig | None = None,
@@ -275,11 +426,7 @@ def dispatch_digest_notifications(
         return results
 
     if force_channel == "signal":
-        res = send_signal_message(
-            recipient=cfg.signal_recipient or "",
-            message=_format_signal_payload(record, cfg),
-            dry_run=dry_run,
-        )
+        res = _send_signal_with_config(record, cfg, dry_run=dry_run)
         results.append(res)
         record.notifications.extend(results)
         return results
@@ -289,11 +436,7 @@ def dispatch_digest_notifications(
 
     if cfg.signal_enabled:
         if cfg.signal_recipient:
-            sig_res = send_signal_message(
-                recipient=cfg.signal_recipient,
-                message=_format_signal_payload(record, cfg),
-                dry_run=dry_run,
-            )
+            sig_res = _send_signal_with_config(record, cfg, dry_run=dry_run)
             results.append(sig_res)
             signal_succeeded = sig_res.success
         else:
