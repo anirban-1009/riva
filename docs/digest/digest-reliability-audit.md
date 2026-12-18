@@ -101,7 +101,7 @@ designed, and the only hard fallback to the template in 47 days was
   intent was clearly for a useful local briefing; the pipeline delivered one,
   but from a different model than configured, for two weeks, with no alert.
 
-## 3. Frozen context is the biggest quality problem
+## 3. Frozen context
 
 This is the dominant cause of the repetitive December briefings, and it is not
 a model issue. The `2026-12-16` template fallback leaked the underlying state:
@@ -118,7 +118,7 @@ context window**. That is why `2026-12-05`, `12-14`, `12-15`, and `12-17` all
 re-raise the same three items — the "use cases documents", the "myuri issue",
 and the "second-round interview."
 
-Two independent failures feed this:
+Two things looked at the time like independent failures feeding this:
 
 1. **Turn ingestion stopped on December 1.** Nothing has been written to
    `memory.db` since.
@@ -130,6 +130,30 @@ Two independent failures feed this:
 
 An empty context window is indistinguishable from "a quiet period" to the
 generator, so nothing surfaced the problem. A staleness guard would have.
+
+### Resolution: neither was a failure
+
+The question this section could not answer from logs alone was whether the
+assistant had been used and failed to record it, or simply had not been used.
+It was the latter, and the code was fine:
+
+- **The gateway was not running.** Nothing listening on `8085`,
+  `riva_gateway.pid` stale, and its log's last entry is `2026-12-01 15:51`. The
+  gateway is manual (`uv run`) — the same fragility as the inference backend, and
+  a conversation cannot be recorded if the process that receives it is not up.
+- **Usage has always been bursty.** 24 turns in late September, a 55-day gap,
+  then 27 turns between `2026-11-23` and `2026-12-01`, and nothing since.
+
+So both "failures" above are consequences of low usage rather than faults:
+turn ingestion is untested rather than broken, and one fact with zero goals is
+what a week of light use yields, not what a broken extractor yields.
+
+That is the more useful finding, because it is the part the pipeline could not
+tell us: **"quiet" and "broken" were indistinguishable in the output.** That is
+now addressed in code — a briefing built on a context older than
+`digest.context_staleness_days` says `No new context since <date>`. With this
+usage pattern that line is expected most days, which is the honest answer and
+the cue to either use the assistant or change what feeds the digest.
 
 ## 4. Latency
 

@@ -27,7 +27,8 @@ Landed on `fix/digest-reliability`:
 | T4.1 enable the macOS fallback | done | in the local `config.yml` (gitignored), not a code change |
 | T5.1 faithful log ordering | done | line-buffered stdout in `main()`, rather than a plist env var |
 | T5.3 structured run record | done | one JSON line per run in `~/.riva/logs/digest-runs.jsonl` |
-| T1.4, T1.5, T2.1, T3.1, T3.2, T4.2, T5.2, T5.4, D1–D3 | not started | see the sequencing below |
+| T3.1 / T3.2 context ingestion | resolved | not a fault — the gateway was not running and there has been no conversation since `2026-12-01`. See the audit's Resolution note |
+| T1.4, T1.5, T2.1, T4.2, T5.2, T5.4, D1–D4 | not started | see the sequencing below |
 
 Unchanged default behavior: an ambiguous deadline or timeout still fails fast
 after one attempt. `signal_retry_on_unknown: true` is what changes that, and
@@ -45,10 +46,17 @@ Immediate effect on the day it landed — the live dry run reported
 `No new context since 2026-12-01 (17 days ago)`, which is exactly the frozen
 context the audit had to find by hand.
 
-Still outstanding: T2.1 (supervise `mlx_lm.server` under launchd — an
-operational change to this machine), T5.2 (log rotation), T5.4 (`riva digest
-doctor`), T1.4 (raise the OpenClaw 10s deadline or file it upstream), T3.1/T3.2
-(why turn ingestion stopped on 2026-12-01), and the decisions D1–D3.
+Still outstanding: T1.4 (raise the OpenClaw 10s deadline or file it upstream),
+T2.1 (supervise `mlx_lm.server` under launchd — an operational change to this
+machine), T4.2 (fallback message contents), T5.2 (log rotation), T5.4 (`riva
+digest doctor`), and the decisions D1–D4.
+
+With T3.1/T3.2 resolved as genuinely low usage rather than a fault, the ordering
+changes. The digest is the only component that runs daily, which makes **T1.4
+the highest-value remaining item**: the briefing fails to reach a phone on
+roughly four days in five, and a desktop banner is no help when nobody is at the
+desk. T2.1 comes next, because every December briefing was written by a fallback
+model. D4 is worth deciding early, since it changes what a quiet day sends.
 
 ## Success criteria
 
@@ -211,6 +219,7 @@ last N delivery outcomes, and launchd agent status. Extend the existing
 | D1 | Pass `--with-mcp` on the scheduled path, or drop external insights from daily digests? | The flag is never set, so the "external insights" section has been empty by omission despite `mcp.enabled: true`. |
 | D2 | Default for `signal_retry_on_unknown`? | Trades duplicate risk against delivery rate. Recommend `false` + WS-4 fallback. |
 | D3 | Should the daily digest keep depending on a manually-started local model? | The primary has been down two weeks with no consequence other than quality. A supervised local model or an always-on provider changes the failure mode. |
+| D4 | When there is nothing new, should the briefing send a short "nothing new since `<date>`" line instead of a rehashed full briefing? | The observed output was the same three items for a week, which reads as noise. A shorter message also has a better chance of landing inside the OpenClaw 10s deadline. |
 
 ## Sequencing
 
