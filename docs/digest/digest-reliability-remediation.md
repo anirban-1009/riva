@@ -13,18 +13,42 @@ out loud when any of those is not true.
 
 ## Status
 
-Landed on this branch so far:
+Landed on `fix/digest-reliability`:
 
-| Task | State |
-|---|---|
-| T1.1 structured `--json` outcome classification | done |
-| T1.2 configurable delivery policy | done |
-| T1.3 opt-in retry for unknown outcomes | done |
-| Everything else | not started |
+| Task | State | Notes |
+|---|---|---|
+| T1.1 classify outcomes from `--json` | done | |
+| T1.2 configurable delivery policy | done | |
+| T1.3 opt-in retry for unknown outcomes | done | default unchanged: still fails fast |
+| T2.2 pre-flight the primary | done | skipped when unreachable, so its timeout budget is never spent |
+| T2.3 provenance in the archive | done | `generator`, `generator_model`, `fallback_reason`, context freshness in the frontmatter |
+| T2.4 alert on degraded mode | done | one macOS banner naming the tier, gated on `macos_fallback` |
+| T3.3 staleness guard | done | the briefing states "no new context since `<date>`"; threshold configurable |
+| T4.1 enable the macOS fallback | done | in the local `config.yml` (gitignored), not a code change |
+| T5.1 faithful log ordering | done | line-buffered stdout in `main()`, rather than a plist env var |
+| T5.3 structured run record | done | one JSON line per run in `~/.riva/logs/digest-runs.jsonl` |
+| T1.4, T1.5, T2.1, T3.1, T3.2, T4.2, T5.2, T5.4, D1–D3 | not started | see the sequencing below |
 
 Unchanged default behavior: an ambiguous deadline or timeout still fails fast
-after one attempt. `signal_retry_on_unknown: true` is what changes that, and it
-should only be enabled once the fallback channel (T4.1) is in place.
+after one attempt. `signal_retry_on_unknown: true` is what changes that, and
+with T4.1 in place the fallback channel catches the case where it does not help.
+
+Because T2.3 and T5.3 landed, the success criteria above are now measurable from
+the run log rather than reconstructed by hand:
+
+```bash
+# the last five runs: tier, latency, context freshness, delivery outcome
+tail -5 ~/.riva/logs/digest-runs.jsonl | python3 -m json.tool --json-lines
+```
+
+Immediate effect on the day it landed — the live dry run reported
+`No new context since 2026-12-01 (17 days ago)`, which is exactly the frozen
+context the audit had to find by hand.
+
+Still outstanding: T2.1 (supervise `mlx_lm.server` under launchd — an
+operational change to this machine), T5.2 (log rotation), T5.4 (`riva digest
+doctor`), T1.4 (raise the OpenClaw 10s deadline or file it upstream), T3.1/T3.2
+(why turn ingestion stopped on 2026-12-01), and the decisions D1–D3.
 
 ## Success criteria
 
