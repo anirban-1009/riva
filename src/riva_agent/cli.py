@@ -545,9 +545,10 @@ def cmd_session_list(args: argparse.Namespace) -> int:
 
 def cmd_digest_generate(args: argparse.Namespace) -> int:
     """Generate a personal daily digest and optionally dispatch notifications."""
-    from riva_agent.digest.dispatcher import dispatch_digest_notifications
+    from riva_agent.digest.dispatcher import dispatch_digest_notifications, send_macos_notification
     from riva_agent.digest.generator import collect_digest_context, generate_digest_async
-    from riva_agent.digest.models import DigestConfig
+    from riva_agent.digest.models import DigestConfig, NotificationResult
+    from riva_agent.digest.runlog import record_run
 
     cfg = DigestConfig.from_env_or_config()
     target_date = args.date or datetime.now().strftime("%Y-%m-%d")
@@ -588,6 +589,7 @@ def cmd_digest_generate(args: argparse.Namespace) -> int:
                 print(record.content_markdown)
                 print("\n---------------\n")
 
+            results: list[NotificationResult] = []
             if not args.no_notify:
                 results = dispatch_digest_notifications(
                     record,
@@ -598,6 +600,26 @@ def cmd_digest_generate(args: argparse.Namespace) -> int:
                 for res in results:
                     status_icon = "✔" if res.success else "✖"
                     print(f"  {status_icon} [{res.channel.upper()}] {res.message}")
+
+            if not args.dry_run:
+                # One JSON line per run: tier, latency, context freshness, and whether
+                # the message reached anyone. The audit had to reconstruct all of this
+                # by hand, from a log with no timestamps.
+                written = record_run(record, results)
+                if written:
+                    print(f"  Run record: {written}")
+
+                if not args.no_notify and record.fallback_reason and cfg.macos_fallback:
+                    # A degraded run used to be invisible for two weeks. Say so once
+                    # per run, through a channel that does not depend on the provider
+                    # that just failed.
+                    alert = send_macos_notification(
+                        title="Riva digest ran degraded",
+                        message=f"{record.generator} wrote today's briefing. {record.fallback_reason}",
+                        subtitle=record.date,
+                    )
+                    icon = "✔" if alert.success else "✖"
+                    print(f"  {icon} [ALERT] {alert.message}")
 
             return 0
         except Exception as e:
@@ -1270,6 +1292,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    # Line-buffer stdout so its progress lines interleave with the log's stderr
+    # lines in the order they happened. Under launchd both streams are appended
+    # to one file; block buffering reordered them enough to make the log
+    # misleading, and lost one run's output entirely.
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, OSError):  # pragma: no cover - unusual stdout
+        pass
+
     parser = build_parser()
     args = parser.parse_args()
     exit_code = args.func(args)

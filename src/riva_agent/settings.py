@@ -118,6 +118,11 @@ class DigestSettings(_Section):
     signal_retry_delay: float = Field(default=3.0, ge=0)
     signal_retry_on_unknown: bool = False
     macos_fallback: bool = True
+    # How old the newest stored conversation turn may be before a briefing says
+    # so out loud, instead of presenting a frozen context as today's news. The
+    # audit found 17 consecutive briefings built from the same context window
+    # with nothing to indicate it.
+    context_staleness_days: int = Field(default=2, ge=1)
 
     @field_validator("signal_recipient", mode="before")
     @classmethod

@@ -87,6 +87,10 @@ embedding:
   threshold: 0.38                      # Max cosine distance threshold for recall (env RIVA_EMBEDDING_THRESHOLD, legacy RIVA_SEMANTIC_DISTANCE_THRESHOLD)
 
 # Proactive Local Digests (Phase 6 / M5)
+# Each run appends one JSON line to ~/.riva/logs/digest-runs.jsonl recording the
+# tier that wrote the briefing, its latency, how fresh its context was, and
+# whether the message actually reached anyone. The same provenance is written
+# into each archived briefing's frontmatter, so the archive is self-describing.
 digest:
   enabled: true
   output_dir: ~/.riva/digests          # Local directory where markdown digests are archived
@@ -106,6 +110,9 @@ digest:
                                        # Signal message. Leave false unless a fallback channel is not
                                        # enough and duplicates are acceptable.
   macos_fallback: true                 # Trigger native macOS banner (osascript) if Signal fails or is unconfigured
+  context_staleness_days: 2            # When the newest stored conversation turn is older than this, the briefing
+                                       # says so explicitly instead of presenting frozen context as today's news
+                                       # (must be >= 1; env: RIVA_DIGEST_CONTEXT_STALENESS_DAYS)
 
 # Model Context Protocol (MCP) Integrations (Phase 7 / M6)
 # Manage dynamically via CLI: riva mcp add <name> <command> [args...] / riva mcp remove <name>

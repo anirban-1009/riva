@@ -51,3 +51,17 @@ class DigestRecord:
     filepath: Path | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     notifications: list[NotificationResult] = field(default_factory=list)
+
+    # Which tier actually produced this briefing. Without this, a run that fell
+    # back to a smaller local model was indistinguishable from a normal one.
+    generator: str = "unknown"  # "openai" | "ollama" | "template" | "dry-run"
+    generator_model: str | None = None
+    fallback_reason: str | None = None
+
+    # Freshness of the context the briefing was built from, so a stale briefing
+    # is visible in the archive rather than only in a briefing nobody compared.
+    context_latest: str | None = None  # date of the newest stored turn
+    context_stale_days: int | None = None
+
+    # Seconds from run start to the archive being written.
+    latency_seconds: float | None = None

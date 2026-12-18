@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -8,15 +9,21 @@ from riva_agent import config
 from riva_agent.digest.generator import (
     build_digest_prompt,
     collect_digest_context,
+    context_freshness,
     generate_digest,
     generate_digest_async,
     generate_offline_fallback_content,
     list_digests,
     read_digest,
+    staleness_note,
     strip_emojis,
     strip_thinking_tags,
 )
 from riva_agent.digest.models import DigestConfig, DigestContext
+
+# The generator's pre-flight probe. Tests force the outcome rather than let it
+# consult the network, so they do not depend on which backends happen to be up.
+PROBE_TARGET = "riva_agent.digest.generator.provider_reachable"
 
 
 def test_strip_thinking_tags():
@@ -245,6 +252,10 @@ async def test_generate_digest_fallback_to_ollama(tmp_path, monkeypatch):
     mock_ollama.chat_async = AsyncMock(return_value="# 🌅 Ollama Digest\nGenerated successfully.")
 
     monkeypatch.setattr(config, "PROVIDER", "openai")
+    # The pre-flight probe would otherwise consult the network, making this test
+    # depend on whether a real backend happens to be listening. Force the primary
+    # to be attempted so the test exercises the primary -> fallback path.
+    monkeypatch.setattr(PROBE_TARGET, lambda *args, **kwargs: (True, "stub"))
 
     def mock_create_provider(name, **kwargs):
         if name == "ollama":
@@ -272,6 +283,7 @@ async def test_generate_digest_fallback_to_offline_content(tmp_path, monkeypatch
     mock_failing.chat_async = AsyncMock(side_effect=RuntimeError("All LLMs offline"))
 
     monkeypatch.setattr(config, "PROVIDER", "openai")
+    monkeypatch.setattr(PROBE_TARGET, lambda *args, **kwargs: (True, "stub"))
     monkeypatch.setattr("riva_agent.digest.generator.create_provider", lambda *args, **kwargs: mock_failing)
 
     record = await generate_digest_async(context=ctx, config_obj=cfg, dry_run=False)
@@ -293,6 +305,7 @@ async def test_generate_digest_empty_response_triggers_fallback(tmp_path, monkey
     mock_empty.chat_async = AsyncMock(return_value="<think>only thoughts</think>")
 
     monkeypatch.setattr(config, "PROVIDER", "ollama")
+    monkeypatch.setattr(PROBE_TARGET, lambda *args, **kwargs: (True, "stub"))
     monkeypatch.setattr("riva_agent.digest.generator.create_provider", lambda *args, **kwargs: mock_empty)
 
     record = await generate_digest_async(context=ctx, config_obj=cfg, dry_run=False)
@@ -303,3 +316,131 @@ async def test_generate_digest_empty_response_triggers_fallback(tmp_path, monkey
 def test_read_digest_ignores_directory_path(tmp_path):
     assert read_digest(tmp_path, output_dir=tmp_path) is None
     assert read_digest("", output_dir=tmp_path) is None
+
+
+@pytest.mark.asyncio
+async def test_preflight_skips_an_unreachable_primary(tmp_path, monkeypatch):
+    """An absent primary is skipped, not waited on: that wait was the run time."""
+    cfg = DigestConfig(output_dir=tmp_path)
+    ctx = DigestContext(date="2026-11-04", profile_goals=[{"key": "deploy", "value": "Prod release"}])
+
+    primary_calls: list[int] = []
+    mock_primary = MagicMock()
+    mock_primary.chat_async = AsyncMock(side_effect=lambda *a, **k: primary_calls.append(1))
+    mock_ollama = MagicMock()
+    mock_ollama.chat_async = AsyncMock(return_value="Ollama wrote this.")
+
+    monkeypatch.setattr(config, "PROVIDER", "openai")
+    monkeypatch.setattr(
+        PROBE_TARGET,
+        lambda *args, **kwargs: (False, "http://localhost:8081/v1/models did not respond"),
+    )
+    monkeypatch.setattr(
+        "riva_agent.digest.generator.create_provider",
+        lambda name, **kwargs: mock_ollama if name == "ollama" else mock_primary,
+    )
+
+    record = await generate_digest_async(context=ctx, config_obj=cfg, dry_run=False)
+
+    assert primary_calls == [], "the primary provider should not be called when the probe fails"
+    assert record.generator == "ollama"
+    assert "unavailable" in (record.fallback_reason or "")
+    assert "Ollama wrote this." in record.content_markdown
+
+
+@pytest.mark.asyncio
+async def test_primary_success_records_provenance(tmp_path, monkeypatch):
+    """The archive records which tier wrote it, so a degraded run stays visible."""
+    cfg = DigestConfig(output_dir=tmp_path)
+    ctx = DigestContext(date="2026-11-04", profile_goals=[{"key": "deploy", "value": "Prod release"}])
+
+    mock_primary = MagicMock()
+    mock_primary.chat_async = AsyncMock(return_value="Primary tier wrote this.")
+
+    monkeypatch.setattr(config, "PROVIDER", "openai")
+    monkeypatch.setattr(config, "ASSISTANT_MODEL", "some-model")
+    monkeypatch.setattr(PROBE_TARGET, lambda *args, **kwargs: (True, "stub"))
+    monkeypatch.setattr("riva_agent.digest.generator.create_provider", lambda *args, **kwargs: mock_primary)
+
+    record = await generate_digest_async(context=ctx, config_obj=cfg, dry_run=False)
+
+    assert record.generator == "openai"
+    assert record.generator_model == "some-model"
+    assert record.fallback_reason is None
+    assert record.latency_seconds is not None
+    assert record.latency_seconds >= 0
+
+    frontmatter = record.filepath.read_text(encoding="utf-8").split("---")[1]
+    assert "generator: openai" in frontmatter
+    assert "generator_model: some-model" in frontmatter
+
+
+def test_context_freshness_and_staleness_note():
+    fresh = DigestContext(date="2026-12-18", recent_turns=[{"created_at": datetime.now().isoformat()}])
+    latest, age = context_freshness(fresh)
+    assert age == 0
+    assert staleness_note(latest, age, threshold=2) is None
+
+    stale = DigestContext(
+        date="2026-12-18",
+        recent_turns=[{"created_at": (datetime.now() - timedelta(days=17)).isoformat()}],
+    )
+    latest, age = context_freshness(stale)
+    assert age == 17
+    note = staleness_note(latest, age, threshold=2)
+    assert note is not None
+    assert "17 days ago" in note
+
+    assert staleness_note(None, None, threshold=2) == "No stored conversation context was available for this briefing."
+
+
+@pytest.mark.asyncio
+async def test_stale_context_is_disclosed_in_the_briefing(tmp_path, monkeypatch):
+    """Seventeen briefings once presented the same frozen context as today's news."""
+    cfg = DigestConfig(output_dir=tmp_path)
+    ctx = DigestContext(
+        date="2026-12-18",
+        recent_turns=[
+            {
+                "role": "user",
+                "content": "Remember the health goal?",
+                "created_at": (datetime.now() - timedelta(days=17)).isoformat(),
+            }
+        ],
+    )
+
+    mock_primary = MagicMock()
+    mock_primary.chat_async = AsyncMock(return_value="A briefing.")
+
+    monkeypatch.setattr(config, "PROVIDER", "openai")
+    monkeypatch.setattr(PROBE_TARGET, lambda *args, **kwargs: (True, "stub"))
+    monkeypatch.setattr("riva_agent.digest.generator.create_provider", lambda *args, **kwargs: mock_primary)
+
+    record = await generate_digest_async(context=ctx, config_obj=cfg, dry_run=False)
+
+    assert "No new context since" in record.content_markdown
+    assert record.context_stale_days == 17
+    assert "context_stale_days: 17" in record.filepath.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_fresh_context_adds_no_note(tmp_path, monkeypatch):
+    cfg = DigestConfig(output_dir=tmp_path)
+    ctx = DigestContext(
+        date="2026-12-18",
+        recent_turns=[
+            {"role": "user", "content": "Just now.", "created_at": datetime.now().isoformat()},
+        ],
+    )
+
+    mock_primary = MagicMock()
+    mock_primary.chat_async = AsyncMock(return_value="A briefing.")
+
+    monkeypatch.setattr(config, "PROVIDER", "openai")
+    monkeypatch.setattr(PROBE_TARGET, lambda *args, **kwargs: (True, "stub"))
+    monkeypatch.setattr("riva_agent.digest.generator.create_provider", lambda *args, **kwargs: mock_primary)
+
+    record = await generate_digest_async(context=ctx, config_obj=cfg, dry_run=False)
+
+    assert "No new context since" not in record.content_markdown
+    assert record.context_latest is not None

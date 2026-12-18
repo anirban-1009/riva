@@ -4,6 +4,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -14,6 +15,7 @@ from common.memory.store import EpisodicStore
 from common.profile.store import ProfileStore
 from riva_agent import config
 from riva_agent.digest.models import DigestConfig, DigestContext, DigestRecord
+from riva_agent.health import provider_reachable
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,47 @@ def strip_emojis(text: str) -> str:
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     lines = [line.lstrip(" \t") if not re.match(r"^[ \t]+[-*]\s", line) else line for line in cleaned.splitlines()]
     return "\n".join(line.rstrip() for line in lines).strip()
+
+
+def _combine_reasons(*reasons: str | None) -> str | None:
+    """Join fallback reasons so the whole path from primary to template is visible."""
+    kept = [reason for reason in reasons if reason]
+    return "; ".join(kept) if kept else None
+
+
+def context_freshness(context: DigestContext) -> tuple[str | None, int | None]:
+    """Return the newest stored turn's date and its age in days, if any.
+
+    A briefing is only as current as the context behind it. The audit found 17
+    consecutive briefings generated from the same frozen context window, with
+    nothing in the output to say so.
+    """
+    latest: datetime | None = None
+    for turn in context.recent_turns:
+        raw = turn.get("created_at")
+        if not raw:
+            continue
+        try:
+            parsed = datetime.fromisoformat(str(raw))
+        except (TypeError, ValueError):
+            continue
+        if latest is None or parsed > latest:
+            latest = parsed
+
+    if latest is None:
+        return None, None
+    return latest.date().isoformat(), (datetime.now().date() - latest.date()).days
+
+
+def staleness_note(latest: str | None, stale_days: int | None, threshold: int) -> str | None:
+    """Describe missing or stale context, or None when the context is current."""
+    if stale_days is None:
+        return "No stored conversation context was available for this briefing."
+    if stale_days > threshold:
+        return (
+            f"No new context since {latest} ({stale_days} days ago), so this briefing reflects what was already known."
+        )
+    return None
 
 
 def collect_digest_context(
@@ -283,7 +326,13 @@ async def generate_digest_async(
     title = f"Daily Briefing: {ctx.date}"
     now_utc = datetime.now(timezone.utc)
 
+    # Which tier produced the content, and why it was not the primary one.
+    generator = "unknown"
+    generator_model: str | None = None
+    fallback_reason: str | None = None
+
     if dry_run:
+        generator = "dry-run"
         insights_section = ""
         if ctx.external_insights:
             insights_section = f"\n\n### External Insights (MCP) ({len(ctx.external_insights)})\n" + "\n".join(
@@ -302,68 +351,117 @@ async def generate_digest_async(
     else:
         messages = build_digest_prompt(ctx)
         content_markdown = None
+        primary_label, primary_model = config.PROVIDER, config.ASSISTANT_MODEL
 
-        # 1. Primary provider
-        active_provider = provider
-        if active_provider is None:
+        # 1. Primary provider, but only if something is actually listening. The
+        #    probe costs a couple of seconds when the backend is up and saves its
+        #    entire request timeout when it is not, which is where most of the
+        #    measured 15-minute median run time went.
+        if provider is not None:
+            # A caller-supplied provider (tests, embedding-style callers) is trusted as-is.
+            active_provider: LLMProvider | None = provider
+        else:
             backend_url = config.OPENAI_BASE_URL if config.PROVIDER == "openai" else config.OLLAMA_BASE_URL
-            active_provider = create_provider(
-                config.PROVIDER,
-                model=config.ASSISTANT_MODEL,
-                base_url=backend_url,
-                api_key=config.OPENAI_API_KEY,
-            )
+            reachable, detail = provider_reachable(config.PROVIDER, backend_url)
+            if reachable:
+                active_provider = create_provider(
+                    config.PROVIDER,
+                    model=config.ASSISTANT_MODEL,
+                    base_url=backend_url,
+                    api_key=config.OPENAI_API_KEY,
+                )
+            else:
+                active_provider = None
+                fallback_reason = f"primary provider {config.PROVIDER!r} unavailable: {detail}"
+                logger.warning("Skipping the primary LLM provider: %s", fallback_reason)
 
-        try:
-            raw_output = await active_provider.chat_async(
-                messages,
-                temperature=0.7,
-                max_tokens=1500,
-            )
-            content_markdown = strip_emojis(strip_thinking_tags(raw_output))
-            if not content_markdown:
-                raise ValueError("Primary LLM provider returned empty content")
-        except Exception as primary_err:
-            logger.warning("Primary LLM provider failed: %s", primary_err)
+        if active_provider is not None:
+            try:
+                raw_output = await active_provider.chat_async(
+                    messages,
+                    temperature=0.7,
+                    max_tokens=1500,
+                )
+                content_markdown = strip_emojis(strip_thinking_tags(raw_output))
+                if not content_markdown:
+                    raise ValueError("Primary LLM provider returned empty content")
+                generator, generator_model = primary_label, primary_model
+            except Exception as primary_err:
+                fallback_reason = f"primary provider failed: {primary_err}"
+                logger.warning("Primary LLM provider failed: %s", primary_err)
 
-            # 2. Ollama fallback (if primary provider was not Ollama and caller did not force provider)
-            if config.PROVIDER != "ollama" and provider is None:
-                try:
-                    logger.info("Attempting fallback to local Ollama daemon...")
-                    ollama_prov = create_provider(
-                        "ollama",
-                        model=config.OLLAMA_MODEL,
-                        base_url=config.OLLAMA_BASE_URL,
-                    )
-                    raw_output = await ollama_prov.chat_async(
-                        messages,
-                        temperature=0.7,
-                        max_tokens=1500,
-                    )
-                    content_markdown = strip_emojis(strip_thinking_tags(raw_output))
-                    logger.info("Successfully synthesized digest via Ollama fallback.")
-                except Exception as ollama_err:
-                    logger.warning("Ollama fallback also failed: %s", ollama_err)
+        # 2. Ollama fallback (skipped when Ollama is already the primary, or when
+        #    the caller forced a provider). The guard is truthiness, not `is None`:
+        #    a provider that answers with only a thinking block leaves an empty
+        #    string behind before raising.
+        if not content_markdown and config.PROVIDER != "ollama" and provider is None:
+            try:
+                logger.info("Attempting fallback to local Ollama daemon...")
+                ollama_prov = create_provider(
+                    "ollama",
+                    model=config.OLLAMA_MODEL,
+                    base_url=config.OLLAMA_BASE_URL,
+                )
+                raw_output = await ollama_prov.chat_async(
+                    messages,
+                    temperature=0.7,
+                    max_tokens=1500,
+                )
+                content_markdown = strip_emojis(strip_thinking_tags(raw_output))
+                if not content_markdown:
+                    raise ValueError("Ollama fallback returned empty content")
+                generator, generator_model = "ollama", config.OLLAMA_MODEL
+                logger.info("Successfully synthesized digest via Ollama fallback.")
+            except Exception as ollama_err:
+                logger.warning("Ollama fallback also failed: %s", ollama_err)
+                fallback_reason = _combine_reasons(fallback_reason, f"ollama fallback failed: {ollama_err}")
 
-            # 3. Deterministic offline template fallback
-            if not content_markdown:
-                logger.info("Generating deterministic offline digest briefing.")
-                content_markdown = generate_offline_fallback_content(ctx, title)
+        # 3. Deterministic offline template fallback
+        if not content_markdown:
+            logger.info("Generating deterministic offline digest briefing.")
+            content_markdown = generate_offline_fallback_content(ctx, title)
+            generator, generator_model = "template", None
 
-    # Prepare file write with YAML frontmatter
-    frontmatter = {
+        if fallback_reason:
+            # One line per run that names the tier, so a degraded week is visible
+            # in the log without reconstructing it from timings.
+            logger.warning("Digest written by the %r tier: %s", generator, fallback_reason)
+
+    # 4. Freshness. A briefing built from a frozen context has to say so; the
+    #    alternative is what the audit found, 17 briefings presenting the same
+    #    stale context as today's news.
+    context_latest, context_stale_days = context_freshness(ctx)
+    stale_note = staleness_note(context_latest, context_stale_days, cfg.context_staleness_days)
+    if stale_note:
+        content_markdown = f"{content_markdown.rstrip()}\n\n*{stale_note}*"
+
+    latency_seconds = (datetime.now(timezone.utc) - now_utc).total_seconds()
+
+    # Prepare file write with YAML frontmatter. Provenance goes in the archive
+    # too, so a briefing stays self-describing long after the log has rotated.
+    frontmatter: dict[str, Any] = {
         "id": digest_id,
         "date": ctx.date,
         "created_at": now_utc.isoformat(),
         "title": title,
+        "generator": generator,
     }
+    if generator_model:
+        frontmatter["generator_model"] = generator_model
+    if fallback_reason:
+        frontmatter["fallback_reason"] = fallback_reason
+    if context_latest:
+        frontmatter["context_latest"] = context_latest
+        frontmatter["context_stale_days"] = context_stale_days
+
     frontmatter_str = yaml.dump(frontmatter, sort_keys=False).strip()
     full_file_text = f"---\n{frontmatter_str}\n---\n\n{content_markdown}\n"
 
-    output_path = cfg.output_dir / f"{ctx.date}-digest.md"
+    output_dir = cfg.output_dir or config.DIGEST_OUTPUT_DIR
+    output_path = output_dir / f"{ctx.date}-digest.md"
 
     if not dry_run:
-        cfg.output_dir.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
         output_path.write_text(full_file_text, encoding="utf-8")
 
     return DigestRecord(
@@ -373,6 +471,12 @@ async def generate_digest_async(
         content_markdown=content_markdown,
         filepath=output_path if not dry_run else None,
         created_at=now_utc,
+        generator=generator,
+        generator_model=generator_model,
+        fallback_reason=fallback_reason,
+        context_latest=context_latest,
+        context_stale_days=context_stale_days,
+        latency_seconds=latency_seconds,
     )
 
 
@@ -491,4 +595,9 @@ def _parse_digest_file(path: Path, content: str) -> DigestRecord | None:
         content_markdown=body.strip(),
         filepath=path,
         created_at=created_at,
+        generator=str(meta.get("generator", "unknown")),
+        generator_model=meta.get("generator_model"),
+        fallback_reason=meta.get("fallback_reason"),
+        context_latest=meta.get("context_latest"),
+        context_stale_days=meta.get("context_stale_days"),
     )

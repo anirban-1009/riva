@@ -11,7 +11,7 @@ from riva_agent.cli import (
     cmd_digest_show,
     cmd_digest_test_notify,
 )
-from riva_agent.digest.models import DigestRecord, NotificationResult
+from riva_agent.digest.models import DigestConfig, DigestRecord, NotificationResult
 
 
 def test_cmd_digest_generate_dry_run(capsys):
@@ -50,6 +50,8 @@ def test_cmd_digest_generate_with_notifications(capsys):
         patch("riva_agent.digest.generator.collect_digest_context"),
         patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
         patch("riva_agent.digest.dispatcher.dispatch_digest_notifications") as mock_disp,
+        # Patched so the test does not append to the real run log.
+        patch("riva_agent.digest.runlog.record_run") as mock_runlog,
     ):
         mock_gen.return_value = DigestRecord(
             id="d1",
@@ -64,6 +66,73 @@ def test_cmd_digest_generate_with_notifications(capsys):
         captured = capsys.readouterr().out
         assert "✔ Digest created" in captured
         assert "[SIGNAL] Delivered to Signal" in captured
+
+        # The run is recorded with the results that were just produced.
+        recorded_results = mock_runlog.call_args.args[1]
+        assert [r.channel for r in recorded_results] == ["signal"]
+
+
+def test_cmd_digest_generate_alerts_when_degraded(capsys, tmp_path):
+    """A degraded run has to be visible, not silent for two weeks."""
+    args = argparse.Namespace(
+        date="2026-11-01",
+        dry_run=False,
+        no_notify=False,
+        channel=None,
+    )
+    with (
+        patch("riva_agent.digest.generator.collect_digest_context"),
+        patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
+        patch("riva_agent.digest.dispatcher.dispatch_digest_notifications", return_value=[]),
+        patch("riva_agent.digest.runlog.record_run") as mock_runlog,
+        patch("riva_agent.digest.dispatcher.send_macos_notification") as mock_alert,
+        # Pin the preference rather than read the machine's config.yml.
+        patch(
+            "riva_agent.digest.models.DigestConfig.from_env_or_config",
+            return_value=DigestConfig(macos_fallback=True),
+        ),
+    ):
+        mock_runlog.return_value = tmp_path / "digest-runs.jsonl"
+        mock_alert.return_value = NotificationResult(channel="macos", success=True, message="banner shown")
+        mock_gen.return_value = DigestRecord(
+            id="d1",
+            date="2026-11-01",
+            title="Daily Briefing: 2026-11-01",
+            content_markdown="# Real content",
+            filepath=Path("/tmp/d1.md"),
+            generator="ollama",
+            fallback_reason="primary provider 'openai' unavailable",
+        )
+
+        assert cmd_digest_generate(args) == 0
+
+    assert mock_alert.call_count == 1
+    assert "degraded" in mock_alert.call_args.kwargs["title"].lower()
+    assert "unavailable" in mock_alert.call_args.kwargs["message"]
+
+
+def test_cmd_digest_generate_does_not_alert_when_healthy(capsys, tmp_path):
+    args = argparse.Namespace(date="2026-11-01", dry_run=False, no_notify=False, channel=None)
+    with (
+        patch("riva_agent.digest.generator.collect_digest_context"),
+        patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
+        patch("riva_agent.digest.dispatcher.dispatch_digest_notifications", return_value=[]),
+        patch("riva_agent.digest.runlog.record_run", return_value=tmp_path / "digest-runs.jsonl"),
+        patch("riva_agent.digest.dispatcher.send_macos_notification") as mock_alert,
+    ):
+        mock_gen.return_value = DigestRecord(
+            id="d1",
+            date="2026-11-01",
+            title="Daily Briefing: 2026-11-01",
+            content_markdown="# Real content",
+            filepath=Path("/tmp/d1.md"),
+            generator="openai",
+            fallback_reason=None,
+        )
+
+        assert cmd_digest_generate(args) == 0
+
+    assert mock_alert.call_count == 0
 
 
 def test_cmd_digest_list(capsys):
