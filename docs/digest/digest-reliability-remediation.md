@@ -27,8 +27,10 @@ Landed on `fix/digest-reliability`:
 | T4.1 enable the macOS fallback | done | in the local `config.yml` (gitignored), not a code change |
 | T5.1 faithful log ordering | done | line-buffered stdout in `main()`, rather than a plist env var |
 | T5.3 structured run record | done | one JSON line per run in `~/.riva/logs/digest-runs.jsonl` |
+| T5.4 `riva digest doctor` | done | one report: backends, Signal bridge, gateway, context freshness, scheduler, recent runs |
+| T1.5 monitor the Signal bridge | done | folded into the doctor report rather than living as a separate check |
 | T3.1 / T3.2 context ingestion | resolved | not a fault — the gateway was not running and there has been no conversation since `2026-12-01`. See the audit's Resolution note |
-| T1.4, T1.5, T2.1, T4.2, T5.2, T5.4, D1–D4 | not started | see the sequencing below |
+| T1.4, T2.1, T4.2, T5.2, D1–D4 | not started | see below |
 
 Unchanged default behavior: an ambiguous deadline or timeout still fails fast
 after one attempt. `signal_retry_on_unknown: true` is what changes that, and
@@ -48,8 +50,8 @@ context the audit had to find by hand.
 
 Still outstanding: T1.4 (raise the OpenClaw 10s deadline or file it upstream),
 T2.1 (supervise `mlx_lm.server` under launchd — an operational change to this
-machine), T4.2 (fallback message contents), T5.2 (log rotation), T5.4 (`riva
-digest doctor`), and the decisions D1–D4.
+machine), T4.2 (fallback message contents), T5.2 (log rotation), and the
+decisions D1–D4.
 
 With T3.1/T3.2 resolved as genuinely low usage rather than a fault, the ordering
 changes. The digest is the only component that runs daily, which makes **T1.4
@@ -57,6 +59,11 @@ the highest-value remaining item**: the briefing fails to reach a phone on
 roughly four days in five, and a desktop banner is no help when nobody is at the
 desk. T2.1 comes next, because every December briefing was written by a fallback
 model. D4 is worth deciding early, since it changes what a quiet day sends.
+
+`riva digest doctor` (T5.4) now reports the two conditions that took a manual
+investigation to find the first time — an absent inference backend, and context
+that has gone stale because nothing is feeding it — so the next review starts
+there rather than in the logs.
 
 ## Success criteria
 
