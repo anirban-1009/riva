@@ -1,6 +1,9 @@
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+from pydantic import ValidationError
+
 from riva_agent.config import (
     DIGEST_ENABLED,
     DIGEST_MACOS_FALLBACK,
@@ -117,13 +120,18 @@ def test_get_digest_config_signal_policy_overrides():
         assert resolved["signal_retry_on_unknown"] is True
 
 
-def test_get_digest_config_signal_policy_tolerates_malformed_values():
-    """A bad value must fall back rather than raise: this resolves at import time."""
+def test_get_digest_config_rejects_malformed_values():
+    """A bad value now fails loudly, naming the field it came from.
+
+    It used to be swallowed and silently replaced with the default, which made a
+    typo ("3O") indistinguishable from not setting the value at all.
+    """
     cfg = {"digest": {"signal": {"timeout": "whenever", "max_retries": "lots"}}}
-    with patch.dict("os.environ", {}, clear=True):
-        resolved = get_digest_config(cfg)
-        assert resolved["signal_timeout"] == 30.0
-        assert resolved["signal_max_retries"] == 3
+    with patch.dict("os.environ", {}, clear=True), pytest.raises(ValidationError) as excinfo:
+        get_digest_config(cfg)
+
+    assert "signal_timeout" in str(excinfo.value)
+    assert "signal_max_retries" in str(excinfo.value)
 
 
 def test_get_digest_config_signal_policy_env_overrides():
