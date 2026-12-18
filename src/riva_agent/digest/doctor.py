@@ -93,6 +93,10 @@ def collect_checks(settings: Settings | None = None) -> list[Check]:
 
 
 def _format_run(entry: dict[str, Any]) -> str:
+    if entry.get("skipped"):
+        reason = entry.get("skip_reason") or "no reason recorded"
+        return f"    {str(entry.get('date')):<10} skipped    {reason}"
+
     model = entry.get("model") or "-"
     latency = entry.get("latency_seconds")
     latency_text = f"{latency:.1f}s" if isinstance(latency, (int, float)) else "-"

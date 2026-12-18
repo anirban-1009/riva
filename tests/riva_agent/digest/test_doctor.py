@@ -167,6 +167,17 @@ def test_report_counts_required_failures_and_shows_runs():
     assert "(context 17d old)" in report
 
 
+def test_report_renders_a_skipped_run():
+    """A quiet day should read as a decision, not as a missing run."""
+    checks = [Check(name="Inference (ollama)", ok=True, detail="ok")]
+    runs = [{"date": "2026-12-19", "skipped": True, "skip_reason": "no new messages in the last 3 days"}]
+
+    report = format_report(checks, runs)
+
+    assert "skipped" in report
+    assert "no new messages in the last 3 days" in report
+
+
 def test_health_report_says_when_no_runs_are_recorded():
     with (
         patch(f"{DOCTOR}.provider_reachable", return_value=(True, "ok")),

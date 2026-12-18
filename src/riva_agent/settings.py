@@ -119,10 +119,13 @@ class DigestSettings(_Section):
     signal_retry_on_unknown: bool = False
     macos_fallback: bool = True
     # How old the newest stored conversation turn may be before a briefing says
-    # so out loud, instead of presenting a frozen context as today's news. The
-    # audit found 17 consecutive briefings built from the same context window
-    # with nothing to indicate it.
+    # so out loud, instead of presenting a frozen context as today's news.
     context_staleness_days: int = Field(default=2, ge=1)
+    # The digest reports on recent activity, so with nothing recent to report it
+    # only becomes a reworded repeat of the last briefing. When the newest turn
+    # is older than this, no briefing is produced at all. Set to null to always
+    # brief, however quiet it has been.
+    max_context_age_days: int | None = Field(default=3, ge=1)
 
     @field_validator("signal_recipient", mode="before")
     @classmethod

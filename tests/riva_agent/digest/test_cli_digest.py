@@ -1,4 +1,5 @@
 import argparse
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -11,7 +12,95 @@ from riva_agent.cli import (
     cmd_digest_show,
     cmd_digest_test_notify,
 )
-from riva_agent.digest.models import DigestConfig, DigestRecord, NotificationResult
+from riva_agent.digest.models import DigestConfig, DigestContext, DigestRecord, NotificationResult
+
+
+def _recent_context(date: str = "2026-11-01") -> DigestContext:
+    """A context whose newest turn is from today, so the recency gate lets the run proceed."""
+    return DigestContext(
+        date=date,
+        recent_turns=[{"role": "user", "content": "hello", "created_at": datetime.now().isoformat()}],
+    )
+
+
+def _stale_context(days_old: int = 17) -> DigestContext:
+    """A context whose newest turn is well outside any recency window."""
+    return DigestContext(
+        date="2026-11-01",
+        recent_turns=[
+            {
+                "role": "user",
+                "content": "old news",
+                "created_at": (datetime.now() - timedelta(days=days_old)).isoformat(),
+            }
+        ],
+    )
+
+
+def test_cmd_digest_generate_skips_when_nothing_recent(capsys):
+    """A quiet machine sends nothing rather than a reworded repeat of last week."""
+    args = argparse.Namespace(date="2026-11-01", dry_run=False, no_notify=False, channel=None)
+    with (
+        patch("riva_agent.digest.generator.collect_digest_context", return_value=_stale_context()),
+        patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
+        patch("riva_agent.digest.dispatcher.dispatch_digest_notifications") as mock_disp,
+        patch("riva_agent.digest.runlog.record_skip") as mock_skip,
+        patch(
+            "riva_agent.digest.models.DigestConfig.from_env_or_config",
+            return_value=DigestConfig(max_context_age_days=3),
+        ),
+    ):
+        assert cmd_digest_generate(args) == 0
+
+    assert mock_gen.call_count == 0, "nothing should have been generated"
+    assert mock_disp.call_count == 0, "nothing should have been sent"
+    assert "skipped" in capsys.readouterr().out.lower()
+
+    # The quiet day is recorded, so a gap in the log is not mistaken for a failure.
+    assert mock_skip.call_count == 1
+    assert "no new messages in the last 3 days" in mock_skip.call_args.args[0]
+
+
+def test_cmd_digest_generate_force_overrides_the_recency_gate(capsys):
+    args = argparse.Namespace(date="2026-11-01", dry_run=True, no_notify=True, channel=None, force=True)
+    with (
+        patch("riva_agent.digest.generator.collect_digest_context", return_value=_stale_context()),
+        patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
+    ):
+        mock_gen.return_value = DigestRecord(
+            id="d1",
+            date="2026-11-01",
+            title="Daily Briefing: 2026-11-01",
+            content_markdown="# Forced",
+            filepath=None,
+        )
+        assert cmd_digest_generate(args) == 0
+
+    assert mock_gen.call_count == 1
+    assert "Forced" in capsys.readouterr().out
+
+
+def test_cmd_digest_generate_recency_gate_can_be_disabled(capsys):
+    """max_context_age_days: null restores an unconditional daily briefing."""
+    args = argparse.Namespace(date="2026-11-01", dry_run=True, no_notify=True, channel=None)
+    with (
+        patch("riva_agent.digest.generator.collect_digest_context", return_value=_stale_context()),
+        patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
+        patch(
+            "riva_agent.digest.models.DigestConfig.from_env_or_config",
+            return_value=DigestConfig(max_context_age_days=None),
+        ),
+    ):
+        mock_gen.return_value = DigestRecord(
+            id="d1",
+            date="2026-11-01",
+            title="Daily Briefing: 2026-11-01",
+            content_markdown="# Body",
+            filepath=None,
+        )
+        assert cmd_digest_generate(args) == 0
+
+    assert mock_gen.call_count == 1
 
 
 def test_cmd_digest_generate_dry_run(capsys):
@@ -22,7 +111,7 @@ def test_cmd_digest_generate_dry_run(capsys):
         channel=None,
     )
     with (
-        patch("riva_agent.digest.generator.collect_digest_context"),
+        patch("riva_agent.digest.generator.collect_digest_context", return_value=_recent_context()),
         patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
     ):
         mock_gen.return_value = DigestRecord(
@@ -47,7 +136,7 @@ def test_cmd_digest_generate_with_notifications(capsys):
         channel="signal",
     )
     with (
-        patch("riva_agent.digest.generator.collect_digest_context"),
+        patch("riva_agent.digest.generator.collect_digest_context", return_value=_recent_context()),
         patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
         patch("riva_agent.digest.dispatcher.dispatch_digest_notifications") as mock_disp,
         # Patched so the test does not append to the real run log.
@@ -81,7 +170,7 @@ def test_cmd_digest_generate_alerts_when_degraded(capsys, tmp_path):
         channel=None,
     )
     with (
-        patch("riva_agent.digest.generator.collect_digest_context"),
+        patch("riva_agent.digest.generator.collect_digest_context", return_value=_recent_context()),
         patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
         patch("riva_agent.digest.dispatcher.dispatch_digest_notifications", return_value=[]),
         patch("riva_agent.digest.runlog.record_run") as mock_runlog,
@@ -114,7 +203,7 @@ def test_cmd_digest_generate_alerts_when_degraded(capsys, tmp_path):
 def test_cmd_digest_generate_does_not_alert_when_healthy(capsys, tmp_path):
     args = argparse.Namespace(date="2026-11-01", dry_run=False, no_notify=False, channel=None)
     with (
-        patch("riva_agent.digest.generator.collect_digest_context"),
+        patch("riva_agent.digest.generator.collect_digest_context", return_value=_recent_context()),
         patch("riva_agent.digest.generator.generate_digest_async", new_callable=AsyncMock) as mock_gen,
         patch("riva_agent.digest.dispatcher.dispatch_digest_notifications", return_value=[]),
         patch("riva_agent.digest.runlog.record_run", return_value=tmp_path / "digest-runs.jsonl"),

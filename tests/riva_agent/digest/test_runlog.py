@@ -9,6 +9,7 @@ from riva_agent.digest.runlog import (
     build_run_entry,
     read_recent_runs,
     record_run,
+    record_skip,
     run_log_path,
     signal_outcome,
 )
@@ -141,3 +142,29 @@ def test_run_log_path_honours_the_environment_override(tmp_path, monkeypatch):
     monkeypatch.setenv(RUN_LOG_DIR_ENV_VAR, str(tmp_path))
 
     assert run_log_path() == tmp_path / "digest-runs.jsonl"
+
+
+def test_record_skip_marks_a_quiet_day_as_deliberate(tmp_path):
+    """A skipped run must be distinguishable from a run that never happened."""
+    path = record_skip(
+        "no new messages in the last 3 days",
+        date="2026-12-19",
+        context_latest="2026-12-01",
+        context_stale_days=18,
+        log_dir=tmp_path,
+    )
+
+    assert path is not None
+    entry = json.loads(path.read_text(encoding="utf-8").strip())
+    assert entry["skipped"] is True
+    assert entry["skip_reason"] == "no new messages in the last 3 days"
+    assert entry["generator"] == "skipped"
+    assert entry["signal_outcome"] == "not_attempted"
+    assert entry["channels"] == []
+    assert entry["context_stale_days"] == 18
+
+
+def test_a_normal_run_is_not_marked_skipped(tmp_path):
+    path = record_run(_record(), [], log_dir=tmp_path)
+
+    assert json.loads(path.read_text(encoding="utf-8").strip())["skipped"] is False

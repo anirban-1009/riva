@@ -98,6 +98,26 @@ def staleness_note(latest: str | None, stale_days: int | None, threshold: int) -
     return None
 
 
+def digest_skip_reason(context: DigestContext, max_age_days: int | None) -> str | None:
+    """Why no briefing should be produced at all, or None to go ahead.
+
+    The digest reports on recent activity. With nothing recent to report it
+    degenerates into a reworded repeat of the previous briefing — the audit found
+    the same three items for a week — so a quiet machine sends nothing rather
+    than something stale. Passing None disables the gate.
+    """
+    if max_age_days is None:
+        return None
+
+    latest, age = context_freshness(context)
+    if age is None:
+        return "no stored conversation context yet"
+    if age > max_age_days:
+        unit = "day" if max_age_days == 1 else "days"
+        return f"no new messages in the last {max_age_days} {unit} (newest is {latest}, {age} days old)"
+    return None
+
+
 def collect_digest_context(
     profile_store: ProfileStore | None = None,
     episodic_store: EpisodicStore | None = None,

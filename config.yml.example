@@ -113,6 +113,11 @@ digest:
   context_staleness_days: 2            # When the newest stored conversation turn is older than this, the briefing
                                        # says so explicitly instead of presenting frozen context as today's news
                                        # (must be >= 1; env: RIVA_DIGEST_CONTEXT_STALENESS_DAYS)
+  max_context_age_days: 3              # Only produce a briefing when the newest stored turn is at most this old.
+                                       # With nothing recent to report, a briefing is a reworded repeat of the last
+                                       # one, so a quiet machine sends nothing at all. Set to null to always brief,
+                                       # or override a single run with `riva digest generate --force`.
+                                       # (must be >= 1 or null; env: RIVA_DIGEST_MAX_CONTEXT_AGE_DAYS)
 
 # Model Context Protocol (MCP) Integrations (Phase 7 / M6)
 # Manage dynamically via CLI: riva mcp add <name> <command> [args...] / riva mcp remove <name>

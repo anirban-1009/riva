@@ -72,6 +72,7 @@ def build_run_entry(
     return {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "date": record.date,
+        "skipped": False,
         "generator": record.generator,
         "model": record.generator_model,
         "fallback_reason": record.fallback_reason,
@@ -82,6 +83,48 @@ def build_run_entry(
         "signal_outcome": signal_outcome(results),
         "channels": [{"channel": r.channel, "success": r.success} for r in results or []],
     }
+
+
+def build_skip_entry(
+    *,
+    date: str,
+    reason: str,
+    context_latest: str | None = None,
+    context_stale_days: int | None = None,
+) -> dict[str, Any]:
+    """The record for a run that produced nothing.
+
+    Written so that a quiet day reads as a deliberate decision rather than as a
+    missing run, which is otherwise indistinguishable from a failure.
+    """
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "date": date,
+        "skipped": True,
+        "skip_reason": reason,
+        "generator": "skipped",
+        "model": None,
+        "fallback_reason": None,
+        "chars": 0,
+        "latency_seconds": None,
+        "context_latest": context_latest,
+        "context_stale_days": context_stale_days,
+        "signal_outcome": "not_attempted",
+        "channels": [],
+    }
+
+
+def _append(entry: dict[str, Any], log_dir: Path | None) -> Path | None:
+    """Append one entry, returning the path written to or None if that failed."""
+    path = run_log_path(log_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, sort_keys=True) + "\n")
+    except OSError as exc:
+        logger.warning("Could not append to the digest run log at %s: %s", path, exc)
+        return None
+    return path
 
 
 def record_run(
@@ -95,16 +138,27 @@ def record_run(
     Returns None when the log could not be written; the failure is logged and
     otherwise ignored.
     """
-    path = run_log_path(log_dir)
-    entry = build_run_entry(record, results)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, sort_keys=True) + "\n")
-    except OSError as exc:
-        logger.warning("Could not append to the digest run log at %s: %s", path, exc)
-        return None
-    return path
+    return _append(build_run_entry(record, results), log_dir)
+
+
+def record_skip(
+    reason: str,
+    *,
+    date: str,
+    context_latest: str | None = None,
+    context_stale_days: int | None = None,
+    log_dir: Path | None = None,
+) -> Path | None:
+    """Append one JSON line for a run that was skipped."""
+    return _append(
+        build_skip_entry(
+            date=date,
+            reason=reason,
+            context_latest=context_latest,
+            context_stale_days=context_stale_days,
+        ),
+        log_dir,
+    )
 
 
 def read_recent_runs(limit: int = 5, *, log_dir: Path | None = None) -> list[dict[str, Any]]:

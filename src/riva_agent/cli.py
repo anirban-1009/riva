@@ -546,9 +546,14 @@ def cmd_session_list(args: argparse.Namespace) -> int:
 def cmd_digest_generate(args: argparse.Namespace) -> int:
     """Generate a personal daily digest and optionally dispatch notifications."""
     from riva_agent.digest.dispatcher import dispatch_digest_notifications, send_macos_notification
-    from riva_agent.digest.generator import collect_digest_context, generate_digest_async
+    from riva_agent.digest.generator import (
+        collect_digest_context,
+        context_freshness,
+        digest_skip_reason,
+        generate_digest_async,
+    )
     from riva_agent.digest.models import DigestConfig, NotificationResult
-    from riva_agent.digest.runlog import record_run
+    from riva_agent.digest.runlog import record_run, record_skip
 
     cfg = DigestConfig.from_env_or_config()
     target_date = args.date or datetime.now().strftime("%Y-%m-%d")
@@ -574,6 +579,25 @@ def cmd_digest_generate(args: argparse.Namespace) -> int:
 
         try:
             ctx = collect_digest_context(date_str=target_date)
+
+            # With nothing recent to report, a briefing is a reworded repeat of
+            # the last one. Say so and stop, rather than spending a full
+            # generation and a notification on it.
+            skip_reason = None if getattr(args, "force", False) else digest_skip_reason(ctx, cfg.max_context_age_days)
+            if skip_reason:
+                latest, age = context_freshness(ctx)
+                print(f"• Digest skipped: {skip_reason}")
+                if not args.dry_run:
+                    written = record_skip(
+                        skip_reason,
+                        date=target_date,
+                        context_latest=latest,
+                        context_stale_days=age,
+                    )
+                    if written:
+                        print(f"  Run record: {written}")
+                return 0
+
             record = await generate_digest_async(
                 context=ctx,
                 config_obj=cfg,
@@ -1158,6 +1182,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--with-mcp",
         action="store_true",
         help="Enrich briefing with live data from configured MCP servers (Lighthouse Genie)",
+    )
+    dig_gen.add_argument(
+        "--force",
+        action="store_true",
+        help="Generate even when nothing recent is in context (overrides digest.max_context_age_days)",
     )
     dig_gen.set_defaults(func=cmd_digest_generate)
 

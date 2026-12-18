@@ -10,6 +10,7 @@ from riva_agent.digest.generator import (
     build_digest_prompt,
     collect_digest_context,
     context_freshness,
+    digest_skip_reason,
     generate_digest,
     generate_digest_async,
     generate_offline_fallback_content,
@@ -392,6 +393,54 @@ def test_context_freshness_and_staleness_note():
     assert "17 days ago" in note
 
     assert staleness_note(None, None, threshold=2) == "No stored conversation context was available for this briefing."
+
+
+def test_digest_skip_reason_gate():
+    """Nothing recent means nothing to brief on, so the run does not happen."""
+
+    def context(days_old: int | None) -> DigestContext:
+        if days_old is None:
+            return DigestContext(date="2026-12-18")
+        return DigestContext(
+            date="2026-12-18",
+            recent_turns=[
+                {
+                    "role": "user",
+                    "content": "x",
+                    "created_at": (datetime.now() - timedelta(days=days_old)).isoformat(),
+                }
+            ],
+        )
+
+    assert digest_skip_reason(context(0), 3) is None
+    assert digest_skip_reason(context(3), 3) is None, "the boundary day is still inside the window"
+
+    reason = digest_skip_reason(context(4), 3)
+    assert reason is not None
+    assert "no new messages in the last 3 days" in reason
+    assert "2026-" in reason
+
+    assert digest_skip_reason(context(None), 3) == "no stored conversation context yet"
+
+    # null disables the gate, restoring an unconditional briefing
+    assert digest_skip_reason(context(400), None) is None
+
+
+def test_digest_skip_reason_singular_day():
+    ctx = DigestContext(
+        date="2026-12-18",
+        recent_turns=[
+            {
+                "role": "user",
+                "content": "x",
+                "created_at": (datetime.now() - timedelta(days=2)).isoformat(),
+            }
+        ],
+    )
+
+    reason = digest_skip_reason(ctx, 1)
+    assert reason is not None
+    assert "the last 1 day " in reason
 
 
 @pytest.mark.asyncio
