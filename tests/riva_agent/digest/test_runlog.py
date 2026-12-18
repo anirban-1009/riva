@@ -4,7 +4,14 @@ import json
 from pathlib import Path
 
 from riva_agent.digest.models import DigestRecord, NotificationResult
-from riva_agent.digest.runlog import build_run_entry, record_run, run_log_path, signal_outcome
+from riva_agent.digest.runlog import (
+    RUN_LOG_DIR_ENV_VAR,
+    build_run_entry,
+    read_recent_runs,
+    record_run,
+    run_log_path,
+    signal_outcome,
+)
 
 
 def _record(**overrides):
@@ -103,3 +110,34 @@ def test_record_run_never_raises_when_the_log_cannot_be_written(tmp_path):
     (tmp_path / "digest-runs.jsonl").mkdir()  # a directory where the file belongs
 
     assert record_run(_record(), [], log_dir=tmp_path) is None
+
+
+def test_read_recent_runs_returns_the_last_entries(tmp_path):
+    for date in ("2026-12-01", "2026-12-02", "2026-12-03"):
+        record_run(_record(date=date), [], log_dir=tmp_path)
+
+    runs = read_recent_runs(limit=2, log_dir=tmp_path)
+
+    assert [entry["date"] for entry in runs] == ["2026-12-02", "2026-12-03"]
+
+
+def test_read_recent_runs_is_empty_when_there_is_no_log(tmp_path):
+    assert read_recent_runs(log_dir=tmp_path) == []
+
+
+def test_read_recent_runs_skips_a_malformed_line(tmp_path):
+    """A truncated write should not blind the status display."""
+    path = run_log_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"date": "2026-12-01"}\nnot json\n{"date": "2026-12-02"}\n', encoding="utf-8")
+
+    runs = read_recent_runs(limit=5, log_dir=tmp_path)
+
+    assert [entry["date"] for entry in runs] == ["2026-12-01", "2026-12-02"]
+
+
+def test_run_log_path_honours_the_environment_override(tmp_path, monkeypatch):
+    """The override the test suite uses to stay out of real telemetry."""
+    monkeypatch.setenv(RUN_LOG_DIR_ENV_VAR, str(tmp_path))
+
+    assert run_log_path() == tmp_path / "digest-runs.jsonl"

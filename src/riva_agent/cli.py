@@ -722,6 +722,14 @@ def cmd_digest_schedule_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_digest_doctor(args: argparse.Namespace) -> int:
+    """Report digest pipeline health: backends, bridge, context, scheduler, recent runs."""
+    from riva_agent.digest.doctor import health_report
+
+    print(health_report(run_limit=getattr(args, "runs", 5)))
+    return 0
+
+
 def cmd_digest_schedule_uninstall(args: argparse.Namespace) -> int:
     """Uninstall macOS launchd agent for daily digest."""
     from riva_agent.digest.scheduler import uninstall_launchd_schedule
@@ -1169,6 +1177,11 @@ def build_parser() -> argparse.ArgumentParser:
     dig_test.add_argument("--recipient", type=str, default=None, help="Signal recipient (e.g. +1234567890)")
     dig_test.add_argument("--dry-run", action="store_true", help="Simulate without actually sending")
     dig_test.set_defaults(func=cmd_digest_test_notify)
+
+    # riva digest doctor
+    dig_doctor = digest_sub.add_parser("doctor", help="Report digest pipeline health")
+    dig_doctor.add_argument("--runs", type=int, default=5, help="How many recent runs to list")
+    dig_doctor.set_defaults(func=cmd_digest_doctor)
 
     # riva digest schedule ...
     dig_sched = digest_sub.add_parser("schedule", help="Manage macOS launchd background schedule")

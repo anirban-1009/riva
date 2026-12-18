@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -24,10 +25,24 @@ logger = logging.getLogger(__name__)
 
 RUN_LOG_NAME = "digest-runs.jsonl"
 
+#: Overrides the run log directory. Set by the test suite so a test that forgets
+#: to patch record_run() cannot append fabricated runs to a real user's log,
+#: where `riva digest doctor` would then report them as history.
+RUN_LOG_DIR_ENV_VAR = "RIVA_DIGEST_RUN_LOG_DIR"
+
 
 def run_log_path(log_dir: Path | None = None) -> Path:
-    """Where run records are appended."""
-    return (log_dir or (DATA_DIR / "logs")) / RUN_LOG_NAME
+    """Where run records are appended.
+
+    Resolved per call rather than at import, so the environment override above
+    takes effect whenever it is set.
+    """
+    if log_dir is not None:
+        return log_dir / RUN_LOG_NAME
+    override = os.environ.get(RUN_LOG_DIR_ENV_VAR)
+    if override:
+        return Path(override).expanduser() / RUN_LOG_NAME
+    return DATA_DIR / "logs" / RUN_LOG_NAME
 
 
 def signal_outcome(results: Sequence[NotificationResult] | None) -> str:
@@ -90,3 +105,32 @@ def record_run(
         logger.warning("Could not append to the digest run log at %s: %s", path, exc)
         return None
     return path
+
+
+def read_recent_runs(limit: int = 5, *, log_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Return the most recent run entries, oldest first. Never raises.
+
+    An unreadable or partially written log yields what could be parsed rather
+    than an error: this backs a status display, which should still work when the
+    thing it describes is broken.
+    """
+    path = run_log_path(log_dir)
+    if not path.is_file():
+        return []
+
+    entries: list[dict[str, Any]] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        logger.warning("Could not read the digest run log at %s: %s", path, exc)
+        return []
+
+    for line in lines[-limit:]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError:
+            logger.warning("Skipping a malformed line in %s", path)
+    return entries
