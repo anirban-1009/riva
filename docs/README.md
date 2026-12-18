@@ -27,6 +27,9 @@ docs/
 │   ├── local-model-memory.md
 │   ├── model-context-window.md
 │   └── llm-investigation-notes.md
+├── digest/               # Scheduled daily briefing: reliability audit and remediation plan
+│   ├── digest-reliability-audit.md
+│   └── digest-reliability-remediation.md
 └── runbooks/             # Operational runbooks and service recovery procedures
     └── local-dev-runbook.md
 ```
@@ -79,3 +82,12 @@ docs/
 | Document | Description |
 |---|---|
 | [Local Dev Runbook](runbooks/local-dev-runbook.md) | Local development setup, port mappings, service controls, and disaster recovery procedures. |
+
+---
+
+## 6. Digest Pipeline & Reliability
+
+| Document | Description |
+|---|---|
+| [Digest Reliability Audit](digest/digest-reliability-audit.md) | What 46 scheduled runs actually show: Signal delivery regression, undetected model fallback, frozen context, latency, and operational hazards. |
+| [Digest Reliability Remediation Plan](digest/digest-reliability-remediation.md) | Plan of record for fixing the above: delivery reliability, provider supervision, context ingestion, notification fallback, and observability, with success criteria and sequencing. |
