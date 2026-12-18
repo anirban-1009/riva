@@ -360,6 +360,9 @@ uv run riva digest generate --dry-run
 # Generate today's briefing and dispatch via Signal (or macOS fallback)
 uv run riva digest generate
 
+# Force a briefing even when nothing recent is in context
+uv run riva digest generate --force
+
 # Enrich briefing with live external research & Notion notes via Lighthouse Genie
 uv run riva digest generate --with-mcp
 
@@ -372,6 +375,12 @@ uv run riva digest list
 # View a specific digest
 uv run riva digest show 2026-11-01
 ```
+
+A briefing is only produced when the newest stored conversation turn is no older
+than `digest.max_context_age_days` (3 by default). Past that there is nothing new
+to report, so the run is skipped and appended to the run log as a skip, rather
+than sending a reworded repeat of the previous briefing. `--force` overrides it
+for one run.
 
 #### Test Notification Dispatch
 ```bash
