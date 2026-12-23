@@ -19,6 +19,8 @@ dependencies = [
     "en-core-web-sm",
     "sqlite-vec>=0.1.9",
     "mcp>=1.0.0",
+    "python-dotenv>=1.2.3",
+    "pydantic>=2.13.4",
 ]
 
 [project.scripts]

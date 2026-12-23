@@ -1,6 +1,9 @@
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+from pydantic import ValidationError
+
 from riva_agent.config import (
     DIGEST_ENABLED,
     DIGEST_MACOS_FALLBACK,
@@ -85,6 +88,75 @@ def test_get_digest_config_env_overrides():
         assert resolved["signal_recipient"] == "+9999999999"
         assert resolved["signal_send_full"] is True
         assert resolved["macos_fallback"] is True
+
+
+def test_get_digest_config_signal_policy_defaults():
+    """Verify the Signal delivery policy has sane defaults."""
+    with patch.dict("os.environ", {}, clear=True):
+        resolved = get_digest_config({})
+        assert resolved["signal_timeout"] == 30.0
+        assert resolved["signal_max_retries"] == 3
+        assert resolved["signal_retry_delay"] == 3.0
+        assert resolved["signal_retry_on_unknown"] is False
+
+
+def test_get_digest_config_signal_policy_overrides():
+    """Verify the Signal delivery policy can be configured from the file."""
+    cfg = {
+        "digest": {
+            "signal": {
+                "timeout": 12.5,
+                "max_retries": 5,
+                "retry_delay": 0.5,
+                "retry_on_unknown": True,
+            }
+        }
+    }
+    with patch.dict("os.environ", {}, clear=True):
+        resolved = get_digest_config(cfg)
+        assert resolved["signal_timeout"] == 12.5
+        assert resolved["signal_max_retries"] == 5
+        assert resolved["signal_retry_delay"] == 0.5
+        assert resolved["signal_retry_on_unknown"] is True
+
+
+def test_get_digest_config_rejects_malformed_values():
+    """A bad value now fails loudly, naming the field it came from.
+
+    It used to be swallowed and silently replaced with the default, which made a
+    typo ("3O") indistinguishable from not setting the value at all.
+    """
+    cfg = {"digest": {"signal": {"timeout": "whenever", "max_retries": "lots"}}}
+    with patch.dict("os.environ", {}, clear=True), pytest.raises(ValidationError) as excinfo:
+        get_digest_config(cfg)
+
+    assert "signal_timeout" in str(excinfo.value)
+    assert "signal_max_retries" in str(excinfo.value)
+
+
+def test_get_digest_config_signal_policy_env_overrides():
+    """Verify environment variables override the Signal delivery policy."""
+    env = {
+        "RIVA_DIGEST_SIGNAL_TIMEOUT": "45",
+        "RIVA_DIGEST_SIGNAL_MAX_RETRIES": "7",
+        "RIVA_DIGEST_SIGNAL_RETRY_DELAY": "1.5",
+        "RIVA_DIGEST_SIGNAL_RETRY_ON_UNKNOWN": "true",
+    }
+    with patch.dict("os.environ", env, clear=True):
+        resolved = get_digest_config({})
+        assert resolved["signal_timeout"] == 45.0
+        assert resolved["signal_max_retries"] == 7
+        assert resolved["signal_retry_delay"] == 1.5
+        assert resolved["signal_retry_on_unknown"] is True
+
+
+def test_digest_config_model_exposes_signal_policy():
+    """Verify DigestConfig carries the delivery policy through to callers."""
+    cfg_obj = DigestConfig.from_env_or_config({})
+    assert cfg_obj.signal_timeout == 30.0
+    assert cfg_obj.signal_max_retries == 3
+    assert cfg_obj.signal_retry_delay == 3.0
+    assert cfg_obj.signal_retry_on_unknown is False
 
 
 def test_digest_config_model():

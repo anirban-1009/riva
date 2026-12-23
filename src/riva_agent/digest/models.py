@@ -3,37 +3,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from riva_agent.config import (
-    DIGEST_OUTPUT_DIR,
-    get_digest_config,
-)
+from riva_agent.settings import DigestSettings
 
-
-@dataclass
-class DigestConfig:
-    """Resolved configuration for digest generation and dispatch."""
-
-    enabled: bool = True
-    output_dir: Path = field(default_factory=lambda: Path(DIGEST_OUTPUT_DIR))
-    schedule_time: str = "08:00"
-    signal_enabled: bool = True
-    signal_recipient: str | None = None
-    signal_send_full: bool = True
-    macos_fallback: bool = True
-
-    @classmethod
-    def from_env_or_config(cls, cfg: dict | None = None) -> "DigestConfig":
-        """Instantiate a DigestConfig using config.py resolution."""
-        resolved = get_digest_config(cfg)
-        return cls(
-            enabled=resolved["enabled"],
-            output_dir=resolved["output_dir"],
-            schedule_time=resolved["schedule_time"],
-            signal_enabled=resolved["signal_enabled"],
-            signal_recipient=resolved["signal_recipient"],
-            signal_send_full=resolved["signal_send_full"],
-            macos_fallback=resolved["macos_fallback"],
-        )
+# The digest settings section *is* the config contract for the generator,
+# dispatcher, and CLI, so it is aliased rather than redeclared. This used to be
+# a dataclass carrying its own copy of every field, which meant one setting had
+# to be added in three places — the schema, the dataclass, and the dict returned
+# by config.get_digest_config() — for it to actually take effect.
+DigestConfig = DigestSettings
 
 
 @dataclass
@@ -74,3 +51,17 @@ class DigestRecord:
     filepath: Path | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     notifications: list[NotificationResult] = field(default_factory=list)
+
+    # Which tier actually produced this briefing. Without this, a run that fell
+    # back to a smaller local model was indistinguishable from a normal one.
+    generator: str = "unknown"  # "openai" | "ollama" | "template" | "dry-run"
+    generator_model: str | None = None
+    fallback_reason: str | None = None
+
+    # Freshness of the context the briefing was built from, so a stale briefing
+    # is visible in the archive rather than only in a briefing nobody compared.
+    context_latest: str | None = None  # date of the newest stored turn
+    context_stale_days: int | None = None
+
+    # Seconds from run start to the archive being written.
+    latency_seconds: float | None = None

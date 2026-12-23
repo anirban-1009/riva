@@ -12,7 +12,8 @@ The canonical wiki documentation mirrors the files in these categorized director
 docs/
 ├── architecture/         # System design, virtual model routing, and agent capabilities
 │   ├── architecture.md
-│   └── assistant-capabilities.md
+│   ├── assistant-capabilities.md
+│   └── configuration-model.md
 ├── memory/               # Episodic store, semantic recall, and profile routing
 │   ├── semantic-memory-architecture.md
 │   ├── nlp-memory-routing.md
@@ -27,6 +28,9 @@ docs/
 │   ├── local-model-memory.md
 │   ├── model-context-window.md
 │   └── llm-investigation-notes.md
+├── digest/               # Scheduled daily briefing: reliability audit and remediation plan
+│   ├── digest-reliability-audit.md
+│   └── digest-reliability-remediation.md
 └── runbooks/             # Operational runbooks and service recovery procedures
     └── local-dev-runbook.md
 ```
@@ -39,6 +43,7 @@ docs/
 |---|---|
 | [System Architecture](architecture/architecture.md) | Three-layer platform design, virtual model routing, API gateway, and plugin protocol. |
 | [Assistant Capabilities](architecture/assistant-capabilities.md) | Assistant runtime modes, capability matrix, extended-thinking heuristics, and tooling specs. |
+| [Configuration Model](architecture/configuration-model.md) | How config.yml, the environment, and the settings schema combine — the precedence ladder, why pydantic-settings was not used, and how to add a setting. |
 
 ---
 
@@ -79,3 +84,12 @@ docs/
 | Document | Description |
 |---|---|
 | [Local Dev Runbook](runbooks/local-dev-runbook.md) | Local development setup, port mappings, service controls, and disaster recovery procedures. |
+
+---
+
+## 6. Digest Pipeline & Reliability
+
+| Document | Description |
+|---|---|
+| [Digest Reliability Audit](digest/digest-reliability-audit.md) | What 46 scheduled runs actually show: Signal delivery regression, undetected model fallback, frozen context, latency, and operational hazards. |
+| [Digest Reliability Remediation Plan](digest/digest-reliability-remediation.md) | Plan of record for fixing the above: delivery reliability, provider supervision, context ingestion, notification fallback, and observability, with success criteria and sequencing. |

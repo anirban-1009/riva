@@ -3,6 +3,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from riva_agent.digest.dispatcher import (
+    _classify_outcome,
+    _extract_json_result,
     _split_text_chunks,
     dispatch_digest_notifications,
     send_macos_notification,
@@ -253,3 +255,131 @@ def test_send_signal_message_no_retry_on_subprocess_timeout():
         assert res.success is False
         assert "Timed out" in res.message
         assert mock_run.call_count == 1
+
+
+# --- Structured (--json) outcome classification -----------------------------
+
+
+def test_extract_json_result_tolerates_surrounding_output():
+    assert _extract_json_result('{"ok": true}') == {"ok": True}
+    assert _extract_json_result('sending...\n{"ok": true}\n') == {"ok": True}
+    assert _extract_json_result("sent") is None
+    assert _extract_json_result("") is None
+    assert _extract_json_result("not json at all") is None
+
+
+def test_extract_json_result_ignores_non_object_json():
+    assert _extract_json_result("[1, 2, 3]") is None
+
+
+def test_classify_outcome_zero_exit_is_delivered():
+    outcome, _, _ = _classify_outcome(0, '{"status": "failed"}', "")
+    assert outcome == "delivered"
+
+
+def test_classify_outcome_prefers_error_field_over_whole_json_blob():
+    # A field named timeoutMs must not be mistaken for a timeout marker.
+    stdout = '{"ok": false, "timeoutMs": 10000, "message": "Signal RPC -1: Failed to send message"}'
+    outcome, detail, _ = _classify_outcome(1, stdout, "")
+    assert outcome == "failed"
+    assert detail == "Signal RPC -1: Failed to send message"
+
+
+def test_classify_outcome_json_error_marking_deadline_is_unknown():
+    stdout = '{"ok": false, "error": "Signal HTTP exceeded deadline after 10000ms"}'
+    outcome, _, _ = _classify_outcome(1, stdout, "")
+    assert outcome == "unknown"
+
+
+def test_classify_outcome_stderr_wins_over_json():
+    stdout = '{"ok": false, "message": "unhelpful"}'
+    outcome, detail, _ = _classify_outcome(1, stdout, "Signal HTTP exceeded deadline after 10000ms")
+    assert outcome == "unknown"
+    assert detail == "Signal HTTP exceeded deadline after 10000ms"
+
+
+def test_classify_outcome_unrecognized_json_is_failure():
+    outcome, _, result = _classify_outcome(1, '{"unexpected": true}', "")
+    assert outcome == "failed"
+    assert result == {"unexpected": True}
+
+
+def test_send_signal_message_requests_json_output():
+    mock_proc = MagicMock(returncode=0, stdout='{"ok": true}', stderr="")
+
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/openclaw"),
+        patch("subprocess.run", return_value=mock_proc) as mock_run,
+    ):
+        res = send_signal_message("+1234567890", "Test message")
+        assert res.success is True
+        assert "--json" in mock_run.call_args.args[0]
+
+
+def test_send_signal_message_json_failure_is_retried():
+    fail_proc = MagicMock(
+        returncode=1,
+        stdout='{"ok": false, "message": "Signal RPC -1: Failed to send message"}',
+        stderr="",
+    )
+
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/openclaw"),
+        patch("subprocess.run", return_value=fail_proc) as mock_run,
+    ):
+        res = send_signal_message("+1234567890", "Test message", max_retries=3, retry_delay=0.0)
+        assert res.success is False
+        assert "after 3 attempt(s)" in res.message
+        assert mock_run.call_count == 3
+
+
+def test_send_signal_message_retry_on_unknown_retries_then_succeeds():
+    ambiguous = MagicMock(returncode=1, stdout="", stderr="Signal HTTP exceeded deadline after 10000ms")
+    success = MagicMock(returncode=0, stdout='{"ok": true}', stderr="")
+
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/openclaw"),
+        patch("subprocess.run", side_effect=[ambiguous, success]) as mock_run,
+    ):
+        res = send_signal_message(
+            "+1234567890",
+            "Test message",
+            max_retries=3,
+            retry_delay=0.0,
+            retry_on_unknown=True,
+        )
+        assert res.success is True
+        assert mock_run.call_count == 2
+
+
+def test_send_signal_message_retry_on_unknown_exhausts_attempts():
+    ambiguous = MagicMock(returncode=1, stdout="", stderr="Signal HTTP exceeded deadline after 10000ms")
+
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/openclaw"),
+        patch("subprocess.run", return_value=ambiguous) as mock_run,
+    ):
+        res = send_signal_message(
+            "+1234567890",
+            "Test message",
+            max_retries=3,
+            retry_delay=0.0,
+            retry_on_unknown=True,
+        )
+        assert res.success is False
+        assert "may still have been enqueued" in res.message
+        assert mock_run.call_count == 3
+
+
+def test_dispatch_uses_configured_signal_policy():
+    record = DigestRecord(id="1", date="2026-12-18", title="T", content_markdown="Body")
+    cfg = DigestConfig(signal_recipient="+1234567890", signal_timeout=12.5, signal_max_retries=5)
+    success = MagicMock(returncode=0, stdout='{"ok": true}', stderr="")
+
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/openclaw"),
+        patch("subprocess.run", return_value=success) as mock_run,
+    ):
+        results = dispatch_digest_notifications(record, cfg, dry_run=False)
+        assert results[0].success is True
+        assert mock_run.call_args.kwargs["timeout"] == 12.5

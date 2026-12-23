@@ -116,6 +116,11 @@ A `200` from `/v1/models` on both ports means the chain is healthy. If the
 gateway is up but the chat request errors, the backend (`mlx_lm.server`) is
 the most likely place to look first — check its own health check above.
 
+For everything the daily digest depends on, `riva digest doctor` covers all of
+the above in one command, plus the Signal bridge, how fresh the stored
+conversation context is, and whether the launchd agent is loaded. Start there
+before reaching for the individual curls.
+
 ## Checking what's on a port
 
 ```bash
@@ -355,6 +360,9 @@ uv run riva digest generate --dry-run
 # Generate today's briefing and dispatch via Signal (or macOS fallback)
 uv run riva digest generate
 
+# Force a briefing even when nothing recent is in context
+uv run riva digest generate --force
+
 # Enrich briefing with live external research & Notion notes via Lighthouse Genie
 uv run riva digest generate --with-mcp
 
@@ -367,6 +375,12 @@ uv run riva digest list
 # View a specific digest
 uv run riva digest show 2026-11-01
 ```
+
+A briefing is only produced when the newest stored conversation turn is no older
+than `digest.max_context_age_days` (3 by default). Past that there is nothing new
+to report, so the run is skipped and appended to the run log as a skip, rather
+than sending a reworded repeat of the previous briefing. `--force` overrides it
+for one run.
 
 #### Test Notification Dispatch
 ```bash
@@ -387,6 +401,34 @@ uv run riva digest schedule install --time "08:00"
 
 # Uninstall and disable launchd agent
 uv run riva digest schedule uninstall
+```
+
+#### Digest pipeline health (`doctor`)
+
+```bash
+# One report: inference backend, its fallback, the Signal bridge, the gateway,
+# context freshness, the scheduler, and the last few runs
+uv run riva digest doctor
+
+# ...or show more run history
+uv run riva digest doctor --runs 20
+```
+
+Required checks are marked `✔`/`✖` and informational ones with `•`, so "the
+fallback is carrying the pipeline" reads differently from "the pipeline cannot
+run at all". The exit status is always 0 — it is a report, not a gate.
+
+Two things it reports are worth watching for on a quiet machine: an absent
+inference backend (briefings are then written by the Ollama fallback), and stale
+context (nothing new has been stored, usually because the gateway is not
+running). A briefing built on stale context says so in the message itself.
+
+Every run also appends one JSON line to `~/.riva/logs/digest-runs.jsonl`
+recording the tier that wrote the briefing, its latency, how fresh its context
+was, and whether the message reached anyone:
+
+```bash
+tail -5 ~/.riva/logs/digest-runs.jsonl | python3 -m json.tool --json-lines
 ```
 
 ### 7. Model Context Protocol (MCP) Management & Server (`riva mcp`)

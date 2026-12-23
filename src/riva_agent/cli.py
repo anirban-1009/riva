@@ -545,9 +545,15 @@ def cmd_session_list(args: argparse.Namespace) -> int:
 
 def cmd_digest_generate(args: argparse.Namespace) -> int:
     """Generate a personal daily digest and optionally dispatch notifications."""
-    from riva_agent.digest.dispatcher import dispatch_digest_notifications
-    from riva_agent.digest.generator import collect_digest_context, generate_digest_async
-    from riva_agent.digest.models import DigestConfig
+    from riva_agent.digest.dispatcher import dispatch_digest_notifications, send_macos_notification
+    from riva_agent.digest.generator import (
+        collect_digest_context,
+        context_freshness,
+        digest_skip_reason,
+        generate_digest_async,
+    )
+    from riva_agent.digest.models import DigestConfig, NotificationResult
+    from riva_agent.digest.runlog import record_run, record_skip
 
     cfg = DigestConfig.from_env_or_config()
     target_date = args.date or datetime.now().strftime("%Y-%m-%d")
@@ -573,6 +579,25 @@ def cmd_digest_generate(args: argparse.Namespace) -> int:
 
         try:
             ctx = collect_digest_context(date_str=target_date)
+
+            # With nothing recent to report, a briefing is a reworded repeat of
+            # the last one. Say so and stop, rather than spending a full
+            # generation and a notification on it.
+            skip_reason = None if getattr(args, "force", False) else digest_skip_reason(ctx, cfg.max_context_age_days)
+            if skip_reason:
+                latest, age = context_freshness(ctx)
+                print(f"• Digest skipped: {skip_reason}")
+                if not args.dry_run:
+                    written = record_skip(
+                        skip_reason,
+                        date=target_date,
+                        context_latest=latest,
+                        context_stale_days=age,
+                    )
+                    if written:
+                        print(f"  Run record: {written}")
+                return 0
+
             record = await generate_digest_async(
                 context=ctx,
                 config_obj=cfg,
@@ -588,6 +613,7 @@ def cmd_digest_generate(args: argparse.Namespace) -> int:
                 print(record.content_markdown)
                 print("\n---------------\n")
 
+            results: list[NotificationResult] = []
             if not args.no_notify:
                 results = dispatch_digest_notifications(
                     record,
@@ -598,6 +624,26 @@ def cmd_digest_generate(args: argparse.Namespace) -> int:
                 for res in results:
                     status_icon = "✔" if res.success else "✖"
                     print(f"  {status_icon} [{res.channel.upper()}] {res.message}")
+
+            if not args.dry_run:
+                # One JSON line per run: tier, latency, context freshness, and whether
+                # the message reached anyone. The audit had to reconstruct all of this
+                # by hand, from a log with no timestamps.
+                written = record_run(record, results)
+                if written:
+                    print(f"  Run record: {written}")
+
+                if not args.no_notify and record.fallback_reason and cfg.macos_fallback:
+                    # A degraded run used to be invisible for two weeks. Say so once
+                    # per run, through a channel that does not depend on the provider
+                    # that just failed.
+                    alert = send_macos_notification(
+                        title="Riva digest ran degraded",
+                        message=f"{record.generator} wrote today's briefing. {record.fallback_reason}",
+                        subtitle=record.date,
+                    )
+                    icon = "✔" if alert.success else "✖"
+                    print(f"  {icon} [ALERT] {alert.message}")
 
             return 0
         except Exception as e:
@@ -697,6 +743,14 @@ def cmd_digest_schedule_status(args: argparse.Namespace) -> int:
     print(f"  Scheduled Time:  {status.get('schedule_time') or 'Not configured'}")
     print(f"  Plist Path:      {status.get('plist_path')}")
     print(f"  Details:         {status.get('detail')}")
+    return 0
+
+
+def cmd_digest_doctor(args: argparse.Namespace) -> int:
+    """Report digest pipeline health: backends, bridge, context, scheduler, recent runs."""
+    from riva_agent.digest.doctor import health_report
+
+    print(health_report(run_limit=getattr(args, "runs", 5)))
     return 0
 
 
@@ -1129,6 +1183,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enrich briefing with live data from configured MCP servers (Lighthouse Genie)",
     )
+    dig_gen.add_argument(
+        "--force",
+        action="store_true",
+        help="Generate even when nothing recent is in context (overrides digest.max_context_age_days)",
+    )
     dig_gen.set_defaults(func=cmd_digest_generate)
 
     # riva digest list
@@ -1147,6 +1206,11 @@ def build_parser() -> argparse.ArgumentParser:
     dig_test.add_argument("--recipient", type=str, default=None, help="Signal recipient (e.g. +1234567890)")
     dig_test.add_argument("--dry-run", action="store_true", help="Simulate without actually sending")
     dig_test.set_defaults(func=cmd_digest_test_notify)
+
+    # riva digest doctor
+    dig_doctor = digest_sub.add_parser("doctor", help="Report digest pipeline health")
+    dig_doctor.add_argument("--runs", type=int, default=5, help="How many recent runs to list")
+    dig_doctor.set_defaults(func=cmd_digest_doctor)
 
     # riva digest schedule ...
     dig_sched = digest_sub.add_parser("schedule", help="Manage macOS launchd background schedule")
@@ -1270,6 +1334,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    # Line-buffer stdout so its progress lines interleave with the log's stderr
+    # lines in the order they happened. Under launchd both streams are appended
+    # to one file; block buffering reordered them enough to make the log
+    # misleading, and lost one run's output entirely.
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, OSError):  # pragma: no cover - unusual stdout
+        pass
+
     parser = build_parser()
     args = parser.parse_args()
     exit_code = args.func(args)

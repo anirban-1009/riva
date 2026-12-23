@@ -6,14 +6,14 @@ import yaml
 
 from common.mcp.manager import MCPClientManager
 from common.mcp.models import ServerConfig
-from riva_agent.config import _CONFIG_PATH
+from riva_agent.settings import CONFIG_PATH
 
 logger = logging.getLogger(__name__)
 
 
 def get_config_path() -> Path:
     """Return the resolved path to config.yml."""
-    return _CONFIG_PATH
+    return CONFIG_PATH
 
 
 def load_raw_config(path: Path | None = None) -> dict[str, Any]:
